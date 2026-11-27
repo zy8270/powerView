@@ -20,8 +20,8 @@
         android:pathData="M31.20,54.00 A22.80,22.80 0 1 0 76.80,54.00 A22.80,22.80 0 1 0 31.20,54.00 Z"
         android:fillColor="#FFC6F6DB" />
 
-    <!-- 白色闪电 -->
+    <!-- 闪电：充电曲线的粉蓝（与 CodeColors.PowerLine 同色） -->
     <path
         android:pathData="M55.69,35.02 L43.88,57.80 L52.31,57.80 L52.73,72.56 L64.13,49.36 L55.69,49.36 Z"
-        android:fillColor="#FFFFFFFF" />
+        android:fillColor="#FF6FD3FF" />
 </vector>

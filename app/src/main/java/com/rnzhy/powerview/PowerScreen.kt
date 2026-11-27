@@ -152,7 +152,7 @@ fun PowerScreen(
                         onClick = onEnterAod,
                     )
 
-                    Spacer(Modifier.height(18.dp))
+                    Spacer(Modifier.height(8.dp))
 
                     // ---------------- 视图切换 ----------------
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -256,7 +256,9 @@ private fun PowerHeadline(
                 interactionSource = remember { MutableInteractionSource() },
                 onClick = onClick,
             )
-            .padding(vertical = 10.dp),
+            // 只留顶部间距；84sp 数字行盒的 descent 本身就很高，
+            // 底部再留白会和「充电功率记录」之间出现一段没意义的空隙
+            .padding(top = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(text = label, color = labelColor, fontSize = 12.sp)
@@ -331,6 +333,8 @@ private fun ChartCard(
         shape = RoundedCornerShape(10.dp),
     ) {
         Column(Modifier.padding(14.dp)) {
+            // 能量积分：只对当前显示的曲线范围做计算，拖到历史时段数字会跟着变
+            val energy = remember(data.samples, scale) { computeEnergy(data.samples, scale) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = "最近 ${settings.window.label}",
@@ -340,6 +344,15 @@ private fun ChartCard(
                     maxLines = 1,
                 )
                 Spacer(Modifier.weight(1f))
+                Text(
+                    text = "已充入 ${formatEnergy(energy.chargedWh)} · 已放电 ${formatEnergy(energy.dischargedWh)}",
+                    color = CodeColors.TextDim,
+                    fontSize = 9.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Spacer(Modifier.width(7.dp))
                 Text(
                     text = if (panOffsetMs > 0) {
                         "${panOffsetMs / 60_000L} 分钟前"

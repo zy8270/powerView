@@ -2,8 +2,10 @@ package com.rnzhy.powerview
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,12 +14,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,17 +38,22 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rnzhy.powerview.ui.theme.CodeColors
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 /**
@@ -76,6 +85,20 @@ fun PowerChart(
     // 否则拖动会一直基于首次组合时的 panOffset 计算，手感会"卡住"。
     val currentOnPan by rememberUpdatedState(onPan)
     var dragAccum by remember { mutableStateOf(0f) }
+
+    // 单击曲线：在点击位置上方弹一个数值气泡，5 秒后自动消失
+    var bubble by remember { mutableStateOf<BubbleState?>(null) }
+    // 绘图区尺寸：气泡横向夹取要用
+    var plotSize by remember { mutableStateOf(IntSize.Zero) }
+    LaunchedEffect(bubble) {
+        val current = bubble ?: return@LaunchedEffect
+        delay(BUBBLE_TIMEOUT_MS)
+        if (bubble === current) bubble = null
+    }
+
+    // 单击取最近样本用的快照；不能拿 samples 当 pointerInput 的 key，
+    // 否则实时模式下每秒都会重建手势检测器
+    val tapSamples by rememberUpdatedState(samples)
 
     val timeFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val timeFormatSec = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
@@ -141,6 +164,7 @@ fun PowerChart(
                 Modifier
                     .weight(1f)
                     .height(176.dp)
+                    .onSizeChanged { plotSize = it }
                     .pointerInput(windowMs) {
                         detectHorizontalDragGestures(
                             onDragStart = { dragAccum = 0f },
@@ -154,6 +178,28 @@ fun PowerChart(
                                 currentOnPan(deltaMs)
                             },
                         )
+                    }
+                    // 单击（与拖动是两个独立手势检测器，互不影响）：
+                    // 把点击位置映射回时间，取最近的样本弹气泡
+                    .pointerInput(windowMs) {
+                        detectTapGestures { offset ->
+                            val list = tapSamples
+                            if (list.size < 2) return@detectTapGestures
+                            val w = size.width.toFloat().coerceAtLeast(1f)
+                            val start = list.first().timestamp
+                            val end = list.last().timestamp
+                            val tapped = start + ((offset.x / w).coerceIn(0f, 1f) * (end - start)).toLong()
+                            var nearest = list.first()
+                            var bestGap = Long.MAX_VALUE
+                            for (s in list) {
+                                val gap = abs(s.timestamp - tapped)
+                                if (gap < bestGap) {
+                                    bestGap = gap
+                                    nearest = s
+                                }
+                            }
+                            bubble = BubbleState(nearest, offset.x, offset.y)
+                        }
                     },
             ) {
                 Canvas(Modifier.fillMaxWidth().height(176.dp)) {
@@ -295,6 +341,19 @@ fun PowerChart(
                         )
                     }
                 }
+
+                // 单击气泡：贴在点击位置上方，5 秒后由 LaunchedEffect 自动关掉
+                bubble?.let { state ->
+                    ChartBubble(
+                        sample = state.sample,
+                        ordered = ordered,
+                        scale = scale,
+                        tapX = state.tapX,
+                        tapY = state.tapY,
+                        plotWidthPx = plotSize.width,
+                        timeFormatSec = timeFormatSec,
+                    )
+                }
             }
         }
 
@@ -324,6 +383,120 @@ fun PowerChart(
                 fontFamily = FontFamily.Monospace,
                 maxLines = 1,
             )
+        }
+    }
+}
+
+/** 对显示范围做功率-时间积分得到的一对能量值（Wh）。 */
+data class ChartEnergy(val chargedWh: Double, val dischargedWh: Double)
+
+/**
+ * 对 [samples]（当前显示的那段曲线）做功率-时间积分，按每条记录自身的
+ * 充放电状态分到「已充入」/「已放电」两桶。
+ *
+ * 时间差直接取相邻样本的时间戳：降采样后的桶间距就是真实时间间隔，
+ * 所以长窗口下积分依然成立。
+ */
+fun computeEnergy(samples: List<PowerSample>, scale: DisplayScale): ChartEnergy {
+    var charged = 0.0
+    var discharged = 0.0
+    for (i in 1 until samples.size) {
+        val dtSeconds = (samples[i].timestamp - samples[i - 1].timestamp) / 1000.0
+        if (dtSeconds <= 0.0) continue
+        val watts = samples[i].powerW(scale)
+        val wh = watts * dtSeconds / 3600.0
+        if (samples[i].charging) charged += wh else discharged += wh
+    }
+    return ChartEnergy(charged, discharged)
+}
+
+/** 不足 1 Wh 时换算成 mWh，避免出现一串 0.00。 */
+fun formatEnergy(wh: Double): String =
+    if (wh < 1.0) {
+        String.format(Locale.US, "%.0f mWh", wh * 1000.0)
+    } else {
+        String.format(Locale.US, "%.2f Wh", wh)
+    }
+
+/** 单击气泡的状态：被点中的样本 + 点击坐标。 */
+private class BubbleState(val sample: PowerSample, val tapX: Float, val tapY: Float)
+
+private const val BUBBLE_TIMEOUT_MS = 5_000L
+
+/**
+ * 数值气泡：显示被点中样本的时间与全部勾选指标的值。
+ *
+ * 位置在点击点上方、水平居中，超宽时夹回绘图区内；
+ * 宽高先用 onSizeChanged 记下来再算 offset（两帧收敛，肉眼无感）。
+ */
+@Composable
+private fun ChartBubble(
+    sample: PowerSample,
+    ordered: List<Metric>,
+    scale: DisplayScale,
+    tapX: Float,
+    tapY: Float,
+    plotWidthPx: Int,
+    timeFormatSec: SimpleDateFormat,
+) {
+    var bubbleSize by remember { mutableStateOf(IntSize.Zero) }
+    Column(
+        modifier = Modifier
+            .offset {
+                val x = (tapX - bubbleSize.width / 2f)
+                    .coerceIn(0f, (plotWidthPx - bubbleSize.width).coerceAtLeast(0).toFloat())
+                val y = (tapY - bubbleSize.height - 10.dp.roundToPx()).coerceAtLeast(0f)
+                IntOffset(x.roundToInt(), y.roundToInt())
+            }
+            .onSizeChanged { bubbleSize = it }
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color(0xF2, 0x10, 0x10, 0x10))
+            .border(1.dp, CodeColors.Border, RoundedCornerShape(6.dp))
+            .padding(horizontal = 9.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text = timeFormatSec.format(Date(sample.timestamp)),
+            color = CodeColors.TextDim,
+            fontSize = 9.sp,
+            fontFamily = FontFamily.Monospace,
+            lineHeight = 11.sp,
+            maxLines = 1,
+            softWrap = false,
+            style = tightTextStyle,
+        )
+        ordered.forEach { metric ->
+            val value = sample.valueOf(metric, scale)
+            if (value.isNaN()) return@forEach
+            val color = CodeColors.metricUiColor(metric, sample.charging)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .size(width = 8.dp, height = 2.5.dp)
+                        .background(color, RoundedCornerShape(1.5.dp)),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = "${metric.label} ${metric.unit}",
+                    color = CodeColors.TextDim,
+                    fontSize = 9.5.sp,
+                    lineHeight = 12.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    style = tightTextStyle,
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = formatValue(value, metric),
+                    color = color,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                    lineHeight = 13.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    style = tightTextStyle,
+                )
+            }
         }
     }
 }
