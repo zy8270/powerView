@@ -1,0 +1,344 @@
+package com.rnzhy.powerview
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.Settings
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+/**
+ * 采样前台服务。
+ *
+ * - 使用 `specialUse` 前台服务类型：Android 15 对 `dataSync` 有 6 小时硬上限，
+ *   24 小时记录会被中途掐断；
+ * - 采样循环只此一处，UI/悬浮窗都从 [PowerRecorder] 读同一份数据；
+ * - 电池广播 + 定时双触发，插拔充电器时立即刷新；
+ * - 可选 WakeLock 与心跳闹钟，尽量扛住国产 ROM 的后台清理。
+ */
+class ChargingPowerService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "powerview_foreground"
+        private const val CHANNEL_NAME = "功率记录"
+        const val NOTIFICATION_ID = 1001
+
+        const val ACTION_START = "com.rnzhy.powerview.action.START"
+        const val ACTION_STOP = "com.rnzhy.powerview.action.STOP"
+
+        /** 采样间隔由设置决定，默认 1s；放电时放宽到 2 倍以省电。 */
+        private const val NOTIFY_UPDATE_MS = 2_000L
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        fun start(context: Context) {
+            val intent = Intent(context, ChargingPowerService::class.java).apply {
+                action = ACTION_START
+            }
+            androidx.core.content.ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, ChargingPowerService::class.java).apply {
+                action = ACTION_STOP
+            }
+            runCatching { context.startService(intent) }
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var loopJob: Job? = null
+    private var overlay: PowerOverlay? = null
+    private var overlayReady = false
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var lastNotify = 0L
+    private var lastNotificationText = ""
+
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_BATTERY_CHANGED) {
+                // 插拔/电量变化时立刻补一次采样，曲线不会等下一个 tick
+                scope.launch { sampleOnce() }
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        Prefs.init(this)
+        PowerRecorder.init(this)
+        ensureChannel()
+        registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        observeOverlaySetting()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopEverything()
+            return START_NOT_STICKY
+        }
+
+        isRunning = true
+        PowerRecorder.setRunning(true)
+        Prefs.setUserStopped(false)
+        startInForeground(buildNotification("读取中…"))
+
+        acquireWakeLockIfNeeded()
+        PowerKeepAlive.scheduleHeartbeat(this)
+        PowerKeepAlive.scheduleJob(this)
+
+        if (loopJob?.isActive != true) {
+            loopJob = scope.launch { samplingLoop() }
+        }
+
+        return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // 用户从最近任务划掉：多数 ROM 会顺带杀掉进程，这里排一个 1s 后的重启
+        if (Prefs.settings.value.keepAlive && !Prefs.settings.value.userStopped) {
+            PowerKeepAlive.scheduleRestart(this, delayMs = 1_000L)
+        }
+        PowerRecorder.flush()
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onDestroy() {
+        isRunning = false
+        PowerRecorder.setRunning(false)
+        runCatching { unregisterReceiver(batteryReceiver) }
+        loopJob?.cancel()
+        detachOverlay()
+        releaseWakeLock()
+        PowerRecorder.flush()
+        // 只在"意外死亡"时安排重启；用户主动停止（userStopped）不再拉起
+        if (Prefs.settings.value.keepAlive && !Prefs.settings.value.userStopped) {
+            PowerKeepAlive.scheduleRestart(this, delayMs = 2_000L)
+        }
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    // ---------------------------------------------------------------- 采样
+
+    private suspend fun samplingLoop() {
+        while (scope.isActive) {
+            sampleOnce()
+            // 固定用设置里的间隔（默认 1 秒）。不再按充电/放电区别对待，
+            // 否则放电时实际间隔会翻倍，和设置里显示的数值对不上。
+            delay(Prefs.settings.value.sampleRate.intervalMs)
+        }
+    }
+
+    private fun sampleOnce(): PowerInfo? {
+        val info = BatteryPowerReader.readPowerInfo(this)
+        PowerState.update(info)
+        if (info == null) return null
+        if (Prefs.settings.value.recordEnabled) {
+            PowerRecorder.add(info)
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastNotify >= NOTIFY_UPDATE_MS) {
+            lastNotify = now
+            updateNotification(info)
+        }
+        ensureOverlayAttached()
+        overlay?.refresh()
+        return info
+    }
+
+    /** 用户可能在 App 内跳去设置授权后才回到前台，这里顺带补挂一次。 */
+    private fun ensureOverlayAttached() {
+        if (!Prefs.settings.value.overlayEnabled) return
+        // 伪息屏期间不允许悬浮窗出现，否则纯黑界面会被打上一块灰底
+        if (PowerState.aodActive.value) {
+            detachOverlay()
+            return
+        }
+        if (overlayReady && overlay != null) return
+        // 系统层面没授权时直接跳过，避免每次采样都白跑一次 addView
+        if (!canDrawOverlays()) return
+        val candidate = PowerOverlay(this)
+        if (candidate.attach()) {
+            overlay?.detach()
+            overlay = candidate
+            overlayReady = true
+        }
+    }
+
+    private fun detachOverlay() {
+        overlay?.detach()
+        overlay = null
+        overlayReady = false
+    }
+
+    private fun canDrawOverlays(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
+
+    // ---------------------------------------------------------------- 悬浮窗
+
+    private fun observeOverlaySetting() {
+        scope.launch {
+            Prefs.settings.collectLatest { settings ->
+                if (settings.overlayEnabled) {
+                    ensureOverlayAttached()
+                } else {
+                    detachOverlay()
+                }
+            }
+        }
+        // 伪息屏开关也决定悬浮窗去留
+        scope.launch {
+            PowerState.aodActive.collectLatest { active ->
+                if (active) {
+                    detachOverlay()
+                } else if (Prefs.settings.value.overlayEnabled) {
+                    ensureOverlayAttached()
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 通知
+
+    private fun startInForeground(notification: Notification) {
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+    }
+
+    private fun ensureChannel() {
+        val nm = getSystemService(NotificationManager::class.java)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            CHANNEL_NAME,
+            NotificationManager.IMPORTANCE_MIN,
+        ).apply {
+            description = "持续记录充电功率曲线"
+            setShowBadge(false)
+            enableVibration(false)
+            setSound(null, null)
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun updateNotification(info: PowerInfo?) {
+        val text = formatPower(info)
+        if (text == lastNotificationText) return
+        lastNotificationText = text
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIFICATION_ID, buildNotification(text))
+    }
+
+    private fun buildNotification(contentText: String): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopPi = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, ChargingPowerService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_power)
+            .setContentTitle("功率记录中")
+            .setContentText(contentText)
+            .setContentIntent(contentPi)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(0, "停止", stopPi)
+            .build()
+    }
+
+    private fun formatPower(info: PowerInfo?): String {
+        if (info == null) return "读取失败"
+        val span = PowerRecorder.span()
+        val recorded = if (span == null) {
+            "未记录"
+        } else {
+            val minutes = (span.last - span.first) / 60_000L
+            if (minutes >= 60) "${minutes / 60} 小时" else "$minutes 分钟"
+        }
+        return String.format(
+            Locale.US,
+            "%s · %.2f W · 已记录 %s",
+            info.chargingType.label,
+            info.powerW,
+            recorded,
+        )
+    }
+
+    // ---------------------------------------------------------------- 保活
+
+    private fun acquireWakeLockIfNeeded() {
+        if (!Prefs.settings.value.keepAlive) return
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(PowerManager::class.java)
+        wakeLock = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "powerView:sampling",
+        ).apply {
+            setReferenceCounted(false)
+            runCatching { acquire(24L * 60 * 60 * 1000) }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wakeLock = null
+    }
+
+    private fun stopEverything() {
+        isRunning = false
+        PowerRecorder.setRunning(false)
+        Prefs.setUserStopped(true)
+        loopJob?.cancel()
+        loopJob = null
+        detachOverlay()
+        releaseWakeLock()
+        PowerKeepAlive.cancelAll(this)
+        PowerRecorder.flush()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+}

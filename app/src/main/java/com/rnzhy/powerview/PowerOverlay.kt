@@ -1,0 +1,547 @@
+package com.rnzhy.powerview
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.ceil
+
+/**
+ * App 内悬浮窗。
+ *
+ * 用 `TYPE_APPLICATION_OVERLAY` 挂在 WindowManager 上，需要 SYSTEM_ALERT_WINDOW
+ * 权限（[Settings.canDrawOverlays]），否则 addView 会抛异常。
+ *
+ * 视觉：灰色半透明圆角底 + 白色功率数字，右侧竖排「+/- 在上、W 在下」。
+ * W 与数字同色，只有 +/- 随充放电变色（充电粉蓝、放电亮红）。
+ *
+ * 交互：拖动移动；点击回到 App；长按关闭悬浮窗。
+ *
+ * 贴边：拖到左右 1/8 屏宽内时贴边，且**严格贴齐**——贴右时窗口右缘与屏幕右缘
+ * 重合（x = 屏宽 - 窗宽），贴左时 x = 0，不留任何 margin。
+ * 数字位数变化导致窗口变宽变窄时，由布局监听器在布局阶段重新对齐，
+ * 所以刷新功率值不会出现左右跳动。
+ */
+class PowerOverlay(private val context: Context) {
+
+    private enum class Edge { NONE, LEFT, RIGHT }
+
+    private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var root: FrameLayout? = null
+    private var powerText: TextView? = null
+    private var unitText: TextView? = null
+    private var signText: TextView? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
+    private var attached = false
+
+    /** 当前锁定在哪条边。锁定后窗口宽度变化会自动重新贴齐。 */
+    private var edgeLock = Edge.NONE
+
+    /** 上一次渲染的功率文本，用于计算新旧宽度差。 */
+    private var lastText: String = "--.-"
+
+    /** 正在执行贴边校正，用于防止 onLayoutChange → updateViewLayout 的递归。 */
+    private var realigning = false
+
+    /**
+     * 挂载悬浮窗。返回是否成功——权限未授予时 addView 会抛异常，
+     * 调用方据此保留重试机会（用户可能稍后才去设置里授权）。
+     */
+    fun attach(): Boolean {
+        if (attached) return true
+        if (!canDrawOverlays()) return false
+        var ok = false
+        runOnMainSync {
+            if (attached) {
+                ok = true
+            } else {
+                ok = attachOnMain()
+            }
+        }
+        return ok
+    }
+
+    private fun canDrawOverlays(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+
+    private fun attachOnMain(): Boolean {
+        val density = context.resources.displayMetrics.density
+
+        val container = FrameLayout(context).apply {
+            background = GradientDrawable().apply {
+                setColor(OVERLAY_BG)
+                cornerRadius = 11f * density
+                setStroke((1f * density).toInt(), OVERLAY_STROKE)
+            }
+        }
+
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                (7f * density).toInt(),
+                (2f * density).toInt(),
+                (5f * density).toInt(),
+                (2f * density).toInt(),
+            )
+        }
+
+        val number = TextView(context).apply {
+            setTextColor(OVERLAY_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            includeFontPadding = false
+            text = "--.-"
+        }
+
+        // 右侧竖排：+/- 在上，W 在下
+        val unitColumn = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val sign = TextView(context).apply {
+            text = "+"
+            setTextColor(OVERLAY_SIGN_CHARGING)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            includeFontPadding = false
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val unit = TextView(context).apply {
+            text = "W"
+            // W 与数字同色，不随充放电变化
+            setTextColor(OVERLAY_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            includeFontPadding = false
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        unitColumn.addView(sign)
+        unitColumn.addView(unit)
+
+        row.addView(number)
+        row.addView(unitColumn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { leftMargin = (2f * density).toInt() })
+        container.addView(row)
+
+        // W 的字形底部要和数字的字形底部平齐。
+        // 两者都不带下伸部（数字、W 都坐在基线上），所以"底部平齐"等价于"基线对齐"。
+        // 列默认是垂直居中的，W 的基线会比数字基线低几个像素，这里按实测基线差平移。
+        // 用一次性布局监听而不是 post：post 可能跑在首次布局之前，量到的高度是 0。
+        val baselineAligner = object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(
+                v: View, l: Int, t: Int, r: Int, b: Int,
+                ol: Int, ot: Int, or2: Int, ob: Int,
+            ) {
+                val num = powerText ?: return
+                if (num.height == 0 || num.baseline < 0 || unit.baseline <= 0 || sign.height == 0) {
+                    return
+                }
+                // W 基线在列内的偏移 = sign 高度 + W 自身基线（sign 在上、W 在下）
+                val wBaselineInColumn = sign.height + unit.baseline
+                unit.translationY = ((num.top + num.baseline) -
+                    (unitColumn.top + wBaselineInColumn)).toFloat()
+                v.removeOnLayoutChangeListener(this)
+            }
+        }
+        container.addOnLayoutChangeListener(baselineAligner)
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            },
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            android.graphics.PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+        }
+
+        root = container
+        powerText = number
+        unitText = unit
+        signText = sign
+        layoutParams = params
+
+        val added = runCatching { wm.addView(container, params) }.isSuccess
+        if (!added) {
+            root = null
+            powerText = null
+            unitText = null
+            signText = null
+            layoutParams = null
+            return false
+        }
+
+        attached = true
+        container.post { restorePosition() }
+        installTouchHandler(container, params)
+        installEdgeKeeper(container, params)
+        refresh()
+        return true
+    }
+
+    fun detach() {
+        runOnMain {
+            val view = root ?: return@runOnMain
+            runCatching { wm.removeView(view) }
+            root = null
+            powerText = null
+            unitText = null
+            signText = null
+            layoutParams = null
+            attached = false
+            edgeLock = Edge.NONE
+        }
+    }
+
+    fun refresh() {
+        // 优先用采样服务的最新值；服务未跑时退回记录里的最后一条
+        val settings = Prefs.settings.value
+        val scale = DisplayScale.of(settings)
+        val info = PowerState.info.value
+        val power: Float
+        val charging: Boolean
+        if (info != null) {
+            power = info.powerW.toFloat()
+            charging = info.isCharging
+        } else {
+            val last = PowerRecorder.latest.value
+            power = last?.powerW(scale) ?: Float.NaN
+            charging = last?.charging ?: false
+        }
+        val text = if (power.isNaN()) "--.-" else String.format(Locale.US, "%.1f", power)
+        val signColor = if (charging) OVERLAY_SIGN_CHARGING else OVERLAY_SIGN_DISCHARGING
+
+        runOnMain {
+            val number = powerText ?: return@runOnMain
+            val view = root ?: return@runOnMain
+            val params = layoutParams ?: return@runOnMain
+
+            if (edgeLock == Edge.RIGHT && text != lastText) {
+                // 右贴边时先把新宽度算出来，再同一帧提交位置和内容。
+                // 若等布局完成后再挪（旧实现），会先变宽再靠边，视觉上抖一下。
+                // 新旧宽度用同一把 Paint 量，舍入误差在差值里相互抵消。
+                val pad = number.paddingLeft + number.paddingRight
+                val oldW = ceil(number.paint.measureText(lastText)).toInt() + pad
+                val newW = ceil(number.paint.measureText(text)).toInt() + pad
+                val delta = newW - oldW
+                if (delta != 0 && view.width > 0) {
+                    params.x = (screenWidth() - (view.width + delta)).coerceAtLeast(0)
+                }
+            }
+            lastText = text
+
+            number.text = text
+            signText?.text = if (charging) "+" else "-"
+            signText?.setTextColor(signColor)
+            // 位置与内容在同一条主线程消息里提交，下一帧同时生效
+            if (edgeLock == Edge.RIGHT) {
+                runCatching { wm.updateViewLayout(view, params) }
+            }
+        }
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    /** 同步在 UI 线程执行，用于需要返回值（addView 成败）的场景。 */
+    private fun runOnMainSync(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            mainHandler.post {
+                try {
+                    block()
+                } finally {
+                    latch.countDown()
+                }
+            }
+            latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+        }
+    }
+
+    // ------------------------------------------------------------ 严格贴边
+
+    /**
+     * 窗口尺寸变化的兜底对齐。
+     *
+     * 功率数字从 "9.9" 变成 "10.1" 时窗口会变宽，若不处理，右贴边的悬浮窗
+     * 会有一部分跑出屏幕。这里监听布局变化，在布局阶段就把 x 校正到
+     * 「屏宽 - 窗宽」（贴右）或 0（贴左），因此不会出现视觉上的跳动。
+     */
+    private fun installEdgeKeeper(view: View, params: WindowManager.LayoutParams) {
+        view.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            val target = edgeTargetX(v) ?: return@addOnLayoutChangeListener
+            if (params.x == target) return@addOnLayoutChangeListener
+            if (realigning) return@addOnLayoutChangeListener
+            // 不能在 onLayoutChange 里直接 updateViewLayout（会重入布局），
+            // 推到下一个消息循环执行，并用标志位防止连环触发。
+            realigning = true
+            v.post {
+                try {
+                    val t = edgeTargetX(v)
+                    if (t != null && params.x != t) {
+                        params.x = t
+                        runCatching { wm.updateViewLayout(v, params) }
+                    }
+                } finally {
+                    realigning = false
+                }
+            }
+        }
+    }
+
+    /** 锁定边时返回应贴的 x，未锁定时返回 null。 */
+    private fun edgeTargetX(view: View): Int? {
+        val viewW = view.width
+        if (viewW <= 0) return null
+        return when (edgeLock) {
+            Edge.LEFT -> 0
+            Edge.RIGHT -> (screenWidth() - viewW).coerceAtLeast(0)
+            Edge.NONE -> null
+        }
+    }
+
+    /** 屏幕宽度：优先用 WindowMetrics，避免导航栏/挖孔导致 displayMetrics 偏小。 */
+    private fun screenWidth(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            wm.currentWindowMetrics.bounds.width()
+        } else {
+            context.resources.displayMetrics.widthPixels
+        }
+
+    private fun screenHeight(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            wm.currentWindowMetrics.bounds.height()
+        } else {
+            context.resources.displayMetrics.heightPixels
+        }
+
+    // ------------------------------------------------------------ 触摸：拖动 / 点击 / 长按
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun installTouchHandler(view: View, params: WindowManager.LayoutParams) {
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+        var dragging = false
+        var longPressFired = false
+
+        val longPress = Runnable {
+            if (!dragging) {
+                longPressFired = true
+                // 长按：关掉悬浮窗（回 App 里可以再打开开关）
+                Prefs.setOverlayEnabled(false)
+            }
+        }
+
+        view.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    startX = params.x
+                    startY = params.y
+                    dragging = false
+                    longPressFired = false
+                    mainHandler.postDelayed(longPress, LONG_PRESS_MS)
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (!dragging && abs(dx) + abs(dy) > TOUCH_SLOP) {
+                        dragging = true
+                        mainHandler.removeCallbacks(longPress)
+                        // 一旦手动拖动就解除贴边锁定，允许放到任意位置
+                        edgeLock = Edge.NONE
+                    }
+                    if (dragging) {
+                        val bounds = dragBounds(view, params)
+                        params.x = (startX + dx.toInt()).coerceIn(bounds.xMin, bounds.xMax)
+                        params.y = (startY + dy.toInt()).coerceIn(bounds.yMin, bounds.yMax)
+                        runCatching { wm.updateViewLayout(view, params) }
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    mainHandler.removeCallbacks(longPress)
+                    when {
+                        dragging -> snapIfNearEdge(view, params)
+                        !longPressFired -> openApp()
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPress)
+                    if (dragging) snapIfNearEdge(view, params)
+                    true
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    /** 点击悬浮窗：回到 App 主界面。 */
+    private fun openApp() {
+        runCatching {
+            context.startActivity(
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                }
+            )
+        }
+    }
+
+    private class Bounds(val xMin: Int, val xMax: Int, val yMin: Int, val yMax: Int)
+
+    /**
+     * 拖动时的活动范围。
+     *
+     * 水平方向允许贴到 0 与「屏宽 - 窗宽」，即真正贴齐边缘；
+     * 垂直方向留一点余量，避免钻进状态栏或导航栏里拿不出来。
+     */
+    private fun dragBounds(view: View, params: WindowManager.LayoutParams): Bounds {
+        val density = context.resources.displayMetrics.density
+        val viewW = view.width.takeIf { it > 0 } ?: params.width.coerceAtLeast(0)
+        val viewH = view.height.takeIf { it > 0 } ?: params.height.coerceAtLeast(0)
+        val vMargin = (12f * density).toInt()
+        return Bounds(
+            xMin = 0,
+            xMax = (screenWidth() - viewW).coerceAtLeast(0),
+            yMin = vMargin,
+            yMax = (screenHeight() - viewH - vMargin).coerceAtLeast(vMargin),
+        )
+    }
+
+    /**
+     * 松手后的贴边逻辑：**只判断左右，且严格贴齐**。
+     *
+     * - 左边距屏幕左缘 < 1/8 屏宽 → 贴左，x = 0；
+     * - 右边距屏幕右缘 < 1/8 屏宽 → 贴右，x = 屏宽 - 窗宽；
+     * - 其它位置保持用户拖到的位置不动，且解除锁定；
+     * - 纵向永不吸附，所以不会出现"弹到角落"。
+     */
+    private fun snapIfNearEdge(view: View, params: WindowManager.LayoutParams) {
+        val screenW = screenWidth()
+        val viewW = view.width.takeIf { it > 0 } ?: params.width.coerceAtLeast(0)
+        val threshold = screenW / 8f
+
+        val leftGap = params.x.toFloat()
+        val rightGap = (screenW - (params.x + viewW)).toFloat()
+
+        when {
+            leftGap <= threshold && leftGap <= rightGap -> {
+                edgeLock = Edge.LEFT
+                params.x = 0
+            }
+            rightGap <= threshold -> {
+                edgeLock = Edge.RIGHT
+                params.x = (screenW - viewW).coerceAtLeast(0)
+            }
+            else -> {
+                edgeLock = Edge.NONE
+            }
+        }
+
+        runCatching { wm.updateViewLayout(view, params) }
+        savePosition(params.x, params.y)
+    }
+
+    private fun savePosition(x: Int, y: Int) {
+        val view = root ?: return
+        val params = layoutParams ?: return
+        val bounds = dragBounds(view, params)
+        Prefs.setOverlayPosition(
+            xFraction = if (bounds.xMax > bounds.xMin) {
+                (x - bounds.xMin).toFloat() / (bounds.xMax - bounds.xMin)
+            } else 0f,
+            yFraction = if (bounds.yMax > bounds.yMin) {
+                (y - bounds.yMin).toFloat() / (bounds.yMax - bounds.yMin)
+            } else 0f,
+        )
+    }
+
+    /** 启动时按上次保存的比例还原；贴边的位置直接还原成严格贴边。 */
+    private fun restorePosition() {
+        val view = root ?: return
+        val params = layoutParams ?: return
+        val settings = Prefs.settings.value
+        val density = context.resources.displayMetrics.density
+        val viewW = view.width.takeIf { it > 0 } ?: (140 * density).toInt()
+        val viewH = view.height.takeIf { it > 0 } ?: (48 * density).toInt()
+        val vMargin = (12f * density).toInt()
+        val screenW = screenWidth()
+        val screenH = screenHeight()
+        val maxX = (screenW - viewW).coerceAtLeast(0)
+        val maxY = (screenH - viewH - vMargin).coerceAtLeast(vMargin)
+
+        val fraction = settings.overlayXFraction
+        params.x = when {
+            fraction <= 0.02f -> {
+                edgeLock = Edge.LEFT
+                0
+            }
+            fraction >= 0.98f -> {
+                edgeLock = Edge.RIGHT
+                maxX
+            }
+            else -> {
+                edgeLock = Edge.NONE
+                (maxX * fraction).toInt().coerceIn(0, maxX)
+            }
+        }
+        params.y = (vMargin + (maxY - vMargin) * settings.overlayYFraction)
+            .toInt()
+            .coerceIn(vMargin, maxY)
+        runCatching { wm.updateViewLayout(view, params) }
+    }
+
+    private companion object {
+        const val LONG_PRESS_MS = 500L
+        const val TOUCH_SLOP = 12f
+
+        val OVERLAY_BG = Color.argb(0x8C, 0x3A, 0x3F, 0x45)      // 灰色半透明
+        val OVERLAY_STROKE = Color.argb(0x33, 0xFF, 0xFF, 0xFF)
+        val OVERLAY_TEXT = Color.argb(0xE6, 0xFF, 0xFF, 0xFF)   // 白色半透明
+        /** 充电：粉蓝，与曲线同色。 */
+        val OVERLAY_SIGN_CHARGING = Color.parseColor("#FF6FD3FF")
+        /** 放电：亮红。深红在深色底上可读性差，这里提亮。 */
+        val OVERLAY_SIGN_DISCHARGING = Color.parseColor("#FFFF5252")
+    }
+}

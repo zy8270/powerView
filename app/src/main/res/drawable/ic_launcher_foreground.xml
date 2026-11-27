@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  自适应图标前景：形状照抄 base.apk（粗圆环 + 中间闪电），配色改为亮绿 + 亮金。
+  图形控制在中心安全区内，圆形/方形/squircle 裁切都不会切到内容。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 圆环：外圆与内圆反向，evenOdd 挖出环带 -->
+    <path
+        android:fillType="evenOdd"
+        android:pathData="M25.30,54.00 A28.70,28.70 0 1 0 82.70,54.00 A28.70,28.70 0 1 0 25.30,54.00 Z M31.20,54.00 A22.80,22.80 0 1 0 76.80,54.00 A22.80,22.80 0 1 0 31.20,54.00 Z"
+        android:fillColor="#FF00E676" />
+
+    <!-- 内圈浅绿填充 -->
+    <path
+        android:pathData="M31.20,54.00 A22.80,22.80 0 1 0 76.80,54.00 A22.80,22.80 0 1 0 31.20,54.00 Z"
+        android:fillColor="#FFC6F6DB" />
+
+    <!-- 白色闪电 -->
+    <path
+        android:pathData="M55.69,35.02 L43.88,57.80 L52.31,57.80 L52.73,72.56 L64.13,49.36 L55.69,49.36 Z"
+        android:fillColor="#FFFFFFFF" />
+</vector>

@@ -1,0 +1,129 @@
+package com.rnzhy.powerview
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.rnzhy.powerview.ui.theme.CodeColors
+import com.rnzhy.powerview.ui.theme.PowerViewTheme
+
+class MainActivity : ComponentActivity() {
+
+    private val requestNotifPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { startSampling() }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(scrim = CodeColors.Background.toArgb()),
+            navigationBarStyle = SystemBarStyle.dark(scrim = CodeColors.Background.toArgb()),
+        )
+        super.onCreate(savedInstanceState)
+
+        Prefs.init(this)
+        PowerRecorder.init(this)
+
+        // 深色 UI 需要浅色系统栏图标
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            startSampling()
+        }
+
+        setContent {
+            PowerViewTheme {
+                var aodMode by remember { mutableStateOf(false) }
+                val view = LocalView.current
+
+                // 进入伪息屏时隐藏状态栏/导航栏并保持常亮，退出时恢复
+                androidx.compose.runtime.LaunchedEffect(aodMode) {
+                    // 悬浮窗挂在 WindowManager 上，不在 Compose 树里，必须显式通知服务摘掉
+                    PowerState.setAodActive(aodMode)
+                    val window = (view.context as? ComponentActivity)?.window ?: return@LaunchedEffect
+                    val controller = WindowCompat.getInsetsController(window, view)
+                    if (aodMode) {
+                        controller.systemBarsBehavior =
+                            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        controller.hide(WindowInsetsCompat.Type.systemBars())
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        controller.show(WindowInsetsCompat.Type.systemBars())
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
+
+                androidx.activity.compose.BackHandler(enabled = aodMode) { aodMode = false }
+
+                val liveInfo by PowerState.info.collectAsState()
+
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(CodeColors.Background)
+                ) {
+                    PowerScreen(onEnterAod = { aodMode = true })
+
+                    AnimatedVisibility(
+                        visible = aodMode,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                    ) {
+                        AodScreen(
+                            info = liveInfo,
+                            levelPercent = liveInfo?.levelPercent ?: 0,
+                            onExit = { aodMode = false },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /** 每次回到前台都确保采样服务活着（用户没主动停止时）。 */
+    override fun onResume() {
+        super.onResume()
+        if (!Prefs.settings.value.userStopped) startSampling()
+    }
+
+    private fun startSampling() {
+        Prefs.init(this)
+        PowerRecorder.init(this)
+        Prefs.setUserStopped(false)
+        runCatching { ChargingPowerService.start(this) }
+        PowerKeepAlive.scheduleHeartbeat(this)
+        PowerKeepAlive.scheduleJob(this)
+    }
+}

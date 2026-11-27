@@ -1,0 +1,998 @@
+package com.rnzhy.powerview
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.rnzhy.powerview.ui.theme.CodeColors
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** 曲线数据快照。 */
+private data class ChartData(
+    val samples: List<PowerSample>,
+    val spanMinutes: Long,
+    val totalCount: Int,
+)
+
+@Composable
+fun PowerScreen(
+    onEnterAod: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val settings by Prefs.settings.collectAsState()
+    val recorderVersion by PowerRecorder.version.collectAsState()
+    val liveInfo by PowerState.info.collectAsState()
+    val running by PowerRecorder.running.collectAsState()
+
+    val scale = remember(settings.dualCell, settings.currentUnitMa) { DisplayScale.of(settings) }
+
+    // 预览窗口相对"最新"往回偏移的时间；0 = 跟随实时
+    var panOffsetMs by remember { mutableLongStateOf(0L) }
+    var drawerOpen by remember { mutableStateOf(false) }
+    var debugExpanded by remember { mutableStateOf(true) }
+
+    // 切窗口时回到实时
+    LaunchedEffect(settings.window) { panOffsetMs = 0L }
+
+    // 拖动后 3 秒没有继续拖动就回弹到实时
+    LaunchedEffect(panOffsetMs) {
+        if (panOffsetMs > 0) {
+            delay(3_000)
+            panOffsetMs = 0L
+        }
+    }
+
+    val chartData by produceState(
+        initialValue = ChartData(emptyList(), 0, 0),
+        settings.window,
+        panOffsetMs,
+        recorderVersion,
+    ) {
+        val now = System.currentTimeMillis()
+        val windowMs = settings.window.millis
+        val end = now - panOffsetMs
+        val start = end - windowMs
+        val span = PowerRecorder.span()
+        val samples = if (panOffsetMs == 0L) {
+            PowerRecorder.query(start, maxPoints = 300)
+        } else {
+            PowerRecorder.queryRange(start, end, maxPoints = 300)
+        }
+        val spanMinutes = if (span == null) 0 else (span.last - span.first) / 60_000L
+        value = ChartData(samples, spanMinutes, PowerRecorder.size())
+    }
+
+    val maxPanMs = remember(chartData.spanMinutes, settings.window) {
+        (chartData.spanMinutes * 60_000L - settings.window.millis).coerceAtLeast(0L)
+    }
+
+    Box(modifier.fillMaxSize().background(CodeColors.Background)) {
+        RightSideDrawer(
+            open = drawerOpen,
+            onOpen = { drawerOpen = true },
+            onDismiss = { drawerOpen = false },
+            drawerContent = {
+                SettingsPanel(
+                    settings = settings,
+                    onClose = { drawerOpen = false },
+                )
+            },
+        ) {
+            Column(Modifier.fillMaxSize().background(CodeColors.Background)) {
+                PowerTopBar(
+                    title = "功率计",
+                    onSettingsClick = { drawerOpen = true },
+                )
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
+                ) {
+                    StatusBar(running = running)
+
+                    PowerHeadline(
+                        info = liveInfo,
+                        onClick = onEnterAod,
+                    )
+
+                    Spacer(Modifier.height(18.dp))
+
+                    // ---------------- 视图切换 ----------------
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "充电功率记录",
+                            color = CodeColors.Text,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        SegmentedToggle(
+                            options = listOf("曲线", "列表"),
+                            selectedIndex = if (settings.viewMode == ViewMode.CHART) 0 else 1,
+                            onSelect = {
+                                Prefs.setViewMode(if (it == 0) ViewMode.CHART else ViewMode.LIST)
+                            },
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+
+                    when (settings.viewMode) {
+                        ViewMode.CHART -> ChartCard(
+                            data = chartData,
+                            settings = settings,
+                            scale = scale,
+                            charging = liveInfo?.isCharging ?: true,
+                            panOffsetMs = panOffsetMs,
+                            onPan = { delta ->
+                                panOffsetMs = (panOffsetMs + delta).coerceIn(0L, maxPanMs)
+                            },
+                        )
+
+                        ViewMode.LIST -> SampleList(
+                            version = recorderVersion,
+                            scale = scale,
+                            unitMa = settings.currentUnitMa,
+                        )
+                    }
+
+                    Spacer(Modifier.height(16.dp))
+                }
+
+                // ---------------- 调试日志：置底、可折叠 ----------------
+                // 开关关掉后连标题都不再出现
+                if (settings.showDebugPanel) {
+                    DebugPanel(
+                        info = liveInfo,
+                        settings = settings,
+                        recordedMinutes = chartData.spanMinutes,
+                        sampleCount = chartData.totalCount,
+                        expanded = debugExpanded,
+                        onToggleExpanded = { debugExpanded = !debugExpanded },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .navigationBarsPadding()
+                            .padding(bottom = 8.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusBar(running: Boolean) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(if (running) CodeColors.Charging else CodeColors.TextDim),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = if (running) "采样中 · 点击功率数字进入全屏" else "已停止",
+            color = CodeColors.TextDim,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+        )
+    }
+}
+
+@Composable
+private fun PowerHeadline(
+    info: PowerInfo?,
+    onClick: () -> Unit,
+) {
+    val display = info?.let { String.format(Locale.US, "%.2f", it.powerW) } ?: "--.--"
+    val label = info?.label.orEmpty()
+    val labelColor = when {
+        info == null -> CodeColors.TextDim
+        info.isCharging -> CodeColors.Charging
+        else -> CodeColors.Discharging
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = onClick,
+            )
+            .padding(vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(text = label, color = labelColor, fontSize = 12.sp)
+        Row(verticalAlignment = Alignment.Bottom) {
+            // 用系统默认字体：等宽字体的小数点左右留白过宽，可读性差
+            Text(
+                text = display,
+                color = CodeColors.Text,
+                fontSize = 84.sp,
+                fontWeight = FontWeight.Light,
+                letterSpacing = 0.sp,
+            )
+            Text(
+                text = "W",
+                color = CodeColors.TextDim,
+                fontSize = 17.sp,
+                // 数字放大后行盒下方的 descent 也变大，这里同步加 3dp
+                // 才能让 W 的基线继续贴着数字的基线（11dp 是 64sp 时的值）
+                modifier = Modifier.padding(bottom = 14.dp, start = 3.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SegmentedToggle(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+) {
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(CodeColors.PanelAlt)
+            .padding(2.dp),
+    ) {
+        options.forEachIndexed { index, label ->
+            val selected = index == selectedIndex
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (selected) CodeColors.Accent else Color.Transparent)
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { MutableInteractionSource() },
+                        onClick = { onSelect(index) },
+                    )
+                    .padding(horizontal = 14.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    text = label,
+                    color = if (selected) Color.White else CodeColors.TextDim,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChartCard(
+    data: ChartData,
+    settings: AppSettings,
+    scale: DisplayScale,
+    charging: Boolean,
+    panOffsetMs: Long,
+    onPan: (Long) -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = CodeColors.Panel),
+        shape = RoundedCornerShape(10.dp),
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "最近 ${settings.window.label}",
+                    color = CodeColors.Text,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = if (panOffsetMs > 0) {
+                        "${panOffsetMs / 60_000L} 分钟前"
+                    } else {
+                        "已记录 ${formatSpan(data.spanMinutes)}"
+                    },
+                    color = CodeColors.TextDim,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            if (data.samples.isEmpty()) {
+                EmptyHint("暂无数据，插上充电器后开始记录")
+            } else {
+                PowerChart(
+                    samples = data.samples,
+                    windowMs = settings.window.millis,
+                    panOffsetMs = panOffsetMs,
+                    scale = scale,
+                    charging = charging,
+                    metrics = settings.metrics,
+                    onPan = onPan,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            // 指标勾选 + 当前值：默认功率/电压/电流，可加温度
+            MetricToggles(
+                selected = settings.metrics,
+                current = data.samples.lastOrNull(),
+                scale = scale,
+                charging = charging,
+                onToggle = { Prefs.toggleMetric(it) },
+            )
+            Spacer(Modifier.height(6.dp))
+            // 曲线长度：从设置搬到这里，和指标放在一起
+            WindowSelector(
+                selected = settings.window,
+                onSelect = { Prefs.setWindow(it) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun EmptyHint(text: String) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(140.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text = text, color = CodeColors.TextDim, fontSize = 12.sp)
+    }
+}
+
+/** 曲线展示长度选择：两排芯片，单行不换行。 */
+@Composable
+private fun WindowSelector(
+    selected: ChartWindow,
+    onSelect: (ChartWindow) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            ChartWindow.entries.take(5).forEach { w ->
+                WindowChip(
+                    label = w.shortLabel,
+                    selected = w == selected,
+                    onClick = { onSelect(w) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            ChartWindow.entries.drop(5).forEach { w ->
+                WindowChip(
+                    label = w.shortLabel,
+                    selected = w == selected,
+                    onClick = { onSelect(w) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+/** 列表视图：横向可滚动，容纳全部字段。 */
+@Composable
+private fun SampleList(version: Int, scale: DisplayScale, unitMa: Boolean) {
+    val rows by produceState(initialValue = emptyList<PowerSample>(), version) {
+        value = PowerRecorder.recent(limit = 200)
+    }
+    val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+    val hScroll = rememberScrollState()
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = CodeColors.Panel),
+        shape = RoundedCornerShape(10.dp),
+    ) {
+        Column {
+            Column(Modifier.horizontalScroll(hScroll)) {
+                Row(
+                    Modifier
+                        .background(CodeColors.PanelAlt)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                ) {
+                    ListHeaderCell("时间", 78.dp)
+                    ListHeaderCell("功率 W", 66.dp)
+                    ListHeaderCell("电压 V", 62.dp)
+                    ListHeaderCell(if (unitMa) "电流 mA" else "电流 uA", 74.dp)
+                    ListHeaderCell("温度 °C", 62.dp)
+                    ListHeaderCell("电量 %", 56.dp)
+                }
+                HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+                if (rows.isEmpty()) {
+                    EmptyHint("暂无记录")
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 380.dp)) {
+                        items(rows) { sample ->
+                            Row(
+                                Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                ListCell(fmt.format(Date(sample.timestamp)), 78.dp, CodeColors.TextDim)
+                                ListCell(
+                                    String.format(Locale.US, "%.2f", sample.powerW(scale)),
+                                    66.dp,
+                                    CodeColors.metricColor(Metric.POWER, charging = true),
+                                    bold = true,
+                                )
+                                ListCell(
+                                    String.format(Locale.US, "%.3f", sample.voltageMv(scale) / 1000f),
+                                    62.dp,
+                                    CodeColors.VoltageLine,
+                                )
+                                val currentText = if (unitMa) {
+                                    String.format(Locale.US, "%.1f", sample.absCurrentUa(scale) / 1000f)
+                                } else {
+                                    String.format(Locale.US, "%.0f", sample.absCurrentUa(scale))
+                                }
+                                ListCell(currentText, 74.dp, CodeColors.CurrentLine)
+                                ListCell(
+                                    if (sample.temperatureC.isNaN()) "--"
+                                    else String.format(Locale.US, "%.1f", sample.temperatureC),
+                                    62.dp,
+                                    CodeColors.TemperatureLine,
+                                )
+                                ListCell(
+                                    if (sample.levelPercent < 0) "--"
+                                    else sample.levelPercent.toString(),
+                                    56.dp,
+                                    CodeColors.TextDim,
+                                )
+                            }
+                            HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.4f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ListHeaderCell(text: String, width: androidx.compose.ui.unit.Dp) {
+    Text(
+        text = text,
+        modifier = Modifier.width(width),
+        color = CodeColors.TextDim,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.Medium,
+        maxLines = 1,
+        softWrap = false,
+    )
+}
+
+@Composable
+private fun ListCell(
+    text: String,
+    width: androidx.compose.ui.unit.Dp,
+    color: Color,
+    bold: Boolean = false,
+) {
+    Text(
+        text = text,
+        modifier = Modifier.width(width),
+        color = color,
+        fontSize = 11.sp,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = if (bold) FontWeight.Medium else FontWeight.Normal,
+        maxLines = 1,
+        softWrap = false,
+    )
+}
+
+// ------------------------------------------------------------------ 设置抽屉
+
+@Composable
+private fun SettingsPanel(
+    settings: AppSettings,
+    onClose: () -> Unit,
+) {
+    val context = LocalContext.current
+    var showMaHint by remember { mutableStateOf(false) }
+    var showClearConfirm by remember { mutableStateOf(false) }
+    var permissionDialog by remember { mutableStateOf<OverlayPermissionCase?>(null) }
+
+    // 每次进入抽屉/回到前台都重新问一次系统
+    var overlayGranted by remember { mutableStateOf(canDrawOverlays(context)) }
+    LaunchedEffect(settings.overlayEnabled) {
+        overlayGranted = canDrawOverlays(context)
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp),
+    ) {
+        // 顶部高度与顶栏一致（52dp），不会被状态栏压住
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(52.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "设置",
+                color = CodeColors.Text,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = "收起",
+                color = CodeColors.TextDim,
+                fontSize = 12.sp,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { MutableInteractionSource() },
+                        onClick = onClose,
+                    )
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            )
+        }
+
+        // ---------------- 悬浮窗 ----------------
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CodeColors.Panel),
+            shape = RoundedCornerShape(10.dp),
+        ) {
+            Column {
+                SettingSwitchRow(
+                    title = "悬浮窗",
+                    subtitle = if (overlayGranted) {
+                        "拖到屏幕左右边缘才会贴边"
+                    } else {
+                        "未授权：需允许显示在其他应用上层"
+                    },
+                    subtitleColor = if (overlayGranted) CodeColors.TextDim else CodeColors.Discharging,
+                    checked = settings.overlayEnabled,
+                    onCheckedChange = { enabled ->
+                        // 开启与关闭都先问系统 API
+                        val granted = canDrawOverlays(context)
+                        overlayGranted = granted
+                        if (!granted) {
+                            permissionDialog = if (enabled) {
+                                OverlayPermissionCase.ENABLE
+                            } else {
+                                OverlayPermissionCase.DISABLE
+                            }
+                            if (!enabled) Prefs.setOverlayEnabled(false)
+                        } else {
+                            Prefs.setOverlayEnabled(enabled)
+                        }
+                    },
+                )
+                if (!overlayGranted) {
+                    HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+                    TextButton(
+                        onClick = { openOverlaySettings(context) },
+                        modifier = Modifier.fillMaxWidth().height(34.dp),
+                    ) {
+                        Text("去系统设置授权", fontSize = 12.sp)
+                    }
+                }
+                HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+                SettingSwitchRow(
+                    title = "双电芯电池",
+                    subtitle = "电压 ×2 估算总功率",
+                    checked = settings.dualCell,
+                    onCheckedChange = { Prefs.setDualCell(it) },
+                )
+                HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+                SettingSwitchRow(
+                    title = "电流单位使用 mA",
+                    subtitle = "仅影响电流显示，不影响记录",
+                    checked = settings.currentUnitMa,
+                    onCheckedChange = {
+                        Prefs.setCurrentUnitMa(it)
+                        if (it) showMaHint = true
+                    },
+                )
+                HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+                SettingSwitchRow(
+                    title = "持续记录",
+                    subtitle = "最长保留 24 小时",
+                    checked = settings.recordEnabled,
+                    onCheckedChange = { Prefs.setRecordEnabled(it) },
+                )
+                HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+                SettingSwitchRow(
+                    title = "显示调试日志",
+                    subtitle = "首页底部的 power_debug.log 面板",
+                    checked = settings.showDebugPanel,
+                    onCheckedChange = { Prefs.setShowDebugPanel(it) },
+                )
+                HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+                SettingSwitchRow(
+                    title = "极致保活",
+                    subtitle = "前台服务 + 心跳闹钟 + 开机自启",
+                    checked = settings.keepAlive,
+                    onCheckedChange = {
+                        Prefs.setKeepAlive(it)
+                        if (it) {
+                            PowerKeepAlive.scheduleHeartbeat(context)
+                            PowerKeepAlive.scheduleJob(context)
+                        } else {
+                            PowerKeepAlive.cancelAll(context)
+                        }
+                    },
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // ---------------- 曲线与采样 ----------------
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CodeColors.Panel),
+            shape = RoundedCornerShape(10.dp),
+        ) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                ChipSection(title = "采样频率") {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        SampleRate.entries.forEach { rate ->
+                            WindowChip(
+                                label = rate.label,
+                                selected = rate == settings.sampleRate,
+                                onClick = { Prefs.setSampleRate(rate) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // ---------------- 系统 ----------------
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CodeColors.Panel),
+            shape = RoundedCornerShape(10.dp),
+        ) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 2.dp)) {
+                ActionRow(
+                    title = "忽略电池优化",
+                    subtitle = "已配置好时无需重复设置",
+                    actionText = "去设置",
+                    onClick = {
+                        if (isIgnoringBatteryOptimizations(context)) {
+                            Toast.makeText(
+                                context,
+                                "已经配置好了，无需重复设置",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        } else {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                                        .apply { data = Uri.parse("package:${context.packageName}") }
+                                )
+                            }.onFailure {
+                                Toast.makeText(context, "无法打开系统设置", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                )
+                HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+                ActionRow(
+                    title = "清除数据",
+                    subtitle = "删除已记录的曲线，不可恢复",
+                    actionText = "清除",
+                    actionColor = CodeColors.Discharging,
+                    titleColor = CodeColors.Discharging,
+                    onClick = { showClearConfirm = true },
+                )
+            }
+        }
+
+        // 署名置底（参考 engCamera 的设置抽屉），点击直达 GitHub 仓库主页
+        HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+        Text(
+            // versionCode 运行时读取，发布日期随版本手更
+            text = "Rnzhy 2026.11.28 ${appVersionCode(context)} powerView MIT",
+            color = CodeColors.Comment,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() },
+                    onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(POWERVIEW_REPO_URL))
+                            )
+                        }
+                    },
+                )
+                .padding(vertical = 10.dp),
+        )
+        Spacer(Modifier.height(16.dp))
+    }
+
+    if (showMaHint) {
+        AlertDialog(
+            onDismissRequest = { showMaHint = false },
+            containerColor = CodeColors.PanelAlt,
+            title = { Text("电流单位已切换") },
+            text = {
+                Text("本项只改变电流的显示单位，功率与曲线始终按原始采样值绘制，切换不会影响已记录的数据。")
+            },
+            confirmButton = {
+                TextButton(onClick = { showMaHint = false }) { Text("知道了") }
+            },
+        )
+    }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            containerColor = CodeColors.PanelAlt,
+            title = { Text("清除所有记录？") },
+            text = { Text("将删除已保存的全部功率曲线数据（最多 24 小时），此操作不可恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showClearConfirm = false
+                    PowerRecorder.clear()
+                }) { Text("清除", color = CodeColors.Discharging) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) { Text("取消") }
+            },
+        )
+    }
+
+    permissionDialog?.let { case ->
+        AlertDialog(
+            onDismissRequest = { permissionDialog = null },
+            containerColor = CodeColors.PanelAlt,
+            title = { Text("悬浮窗权限未开启") },
+            text = {
+                Text(
+                    if (case == OverlayPermissionCase.ENABLE) {
+                        "系统检测到「显示在其他应用上层」尚未授权，无法创建悬浮窗。请到系统设置中为本应用开启该权限后再回来打开开关。"
+                    } else {
+                        "系统检测到「显示在其他应用上层」当前未授权，悬浮窗其实一直没能显示。可以到系统设置中开启后再重新打开开关。"
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    permissionDialog = null
+                    openOverlaySettings(context)
+                }) { Text("去设置") }
+            },
+            dismissButton = {
+                TextButton(onClick = { permissionDialog = null }) { Text("取消") }
+            },
+        )
+    }
+}
+
+/** 分组小标题 + 内容，行距统一收紧。 */
+@Composable
+private fun ChipSection(title: String, content: @Composable () -> Unit) {
+    Column(Modifier.padding(vertical = 8.dp)) {
+        Text(
+            text = title,
+            color = CodeColors.Text,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
+        Spacer(Modifier.height(6.dp))
+        content()
+    }
+}
+
+private enum class OverlayPermissionCase { ENABLE, DISABLE }
+
+private fun canDrawOverlays(context: Context): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+
+private fun isIgnoringBatteryOptimizations(context: Context): Boolean = runCatching {
+    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    pm.isIgnoringBatteryOptimizations(context.packageName)
+}.getOrDefault(false)
+
+private fun openOverlaySettings(context: Context) {
+    runCatching {
+        context.startActivity(
+            Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${context.packageName}"),
+            )
+        )
+    }
+}
+
+/** versionCode 运行时读取，随版本自增；署名里用于标记构建。 */
+private fun appVersionCode(context: Context): Long = runCatching {
+    context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
+}.getOrDefault(0L)
+
+/** 本项目在 GitHub 上的位置：署名点击跳这里。 */
+private const val POWERVIEW_REPO_URL = "https://github.com/zy8270/powerView"
+
+@Composable
+private fun WindowChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    // 自己画而不是用 FilterChip：默认左右内边距 16dp，5 个并排会把 "30m" 挤成两行
+    Box(
+        modifier = modifier
+            .height(28.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (selected) CodeColors.Accent else CodeColors.PanelAlt)
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (selected) Color.White else CodeColors.TextDim,
+            fontSize = 10.5.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+/** 开关配色：关闭态必须让圆圈可见（深色主题下默认值与轨道同色）。 */
+@Composable
+private fun switchColors() = SwitchDefaults.colors(
+    checkedThumbColor = Color.White,
+    checkedTrackColor = CodeColors.Accent,
+    checkedBorderColor = Color.Transparent,
+    uncheckedThumbColor = Color(0xFFC8C8CC),
+    uncheckedTrackColor = Color(0xFF3A3A3E),
+    uncheckedBorderColor = Color.Transparent,
+)
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    subtitleColor: Color = CodeColors.TextDim,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                color = CodeColors.Text,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+            Spacer(Modifier.height(1.dp))
+            Text(
+                subtitle,
+                color = subtitleColor,
+                fontSize = 10.5.sp,
+                maxLines = 2,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = switchColors(),
+        )
+    }
+}
+
+@Composable
+private fun ActionRow(
+    title: String,
+    subtitle: String,
+    actionText: String,
+    onClick: () -> Unit,
+    actionColor: Color = CodeColors.Accent,
+    titleColor: Color = CodeColors.Text,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                color = titleColor,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+            Spacer(Modifier.height(1.dp))
+            Text(subtitle, color = CodeColors.TextDim, fontSize = 10.5.sp, maxLines = 2)
+        }
+        TextButton(onClick = onClick) {
+            Text(actionText, fontSize = 12.sp, color = actionColor)
+        }
+    }
+}

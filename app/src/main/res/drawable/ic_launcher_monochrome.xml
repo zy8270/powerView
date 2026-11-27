@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 单色图标（Android 13 主题图标）：圆环 + 挖空的闪电 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillType="evenOdd"
+        android:pathData="M25.30,54.00 A28.70,28.70 0 1 0 82.70,54.00 A28.70,28.70 0 1 0 25.30,54.00 Z M31.20,54.00 A22.80,22.80 0 1 0 76.80,54.00 A22.80,22.80 0 1 0 31.20,54.00 Z"
+        android:fillColor="#FF000000" />
+    <path
+        android:fillType="evenOdd"
+        android:pathData="M31.20,54.00 A22.80,22.80 0 1 0 76.80,54.00 A22.80,22.80 0 1 0 31.20,54.00 Z M55.69,35.02 L43.88,57.80 L52.31,57.80 L52.73,72.56 L64.13,49.36 L55.69,49.36 Z"
+        android:fillColor="#FF000000" />
+</vector>
