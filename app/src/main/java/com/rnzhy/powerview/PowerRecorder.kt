@@ -412,12 +412,56 @@ object PowerRecorder {
     /** 列表视图：按时间倒序取最近 [limit] 条原始记录。 */
     @Synchronized
     fun recent(limit: Int): List<PowerSample> {
-        if (ring.count == 0) return emptyList()
+        if (ring.count == 0 || limit <= 0) return emptyList()
         val from = (ring.count - limit).coerceAtLeast(0)
         val out = ArrayList<PowerSample>(ring.count - from)
         for (i in ring.count - 1 downTo from) {
             out.add(ring.sampleAt(i))
         }
+        return out
+    }
+
+    /**
+     * 分页取比 [afterMs] **新**的记录，最多 [limit] 条，时间倒序（最新的在最前）。
+     *
+     * 列表视图用它把新到达的样本插到顶部，已加载的历史不会被挤掉。
+     */
+    @Synchronized
+    fun recentAfter(afterMs: Long, limit: Int): List<PowerSample> {
+        if (ring.count == 0 || limit <= 0) return emptyList()
+        // 二分找第一个时间戳 > afterMs 的索引
+        var lo = 0
+        var hi = ring.count
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (ring.timeAt(mid) > afterMs) hi = mid else lo = mid + 1
+        }
+        if (lo >= ring.count) return emptyList()
+        val end = (lo + limit).coerceAtMost(ring.count)
+        val out = ArrayList<PowerSample>(end - lo)
+        for (i in end - 1 downTo lo) out.add(ring.sampleAt(i))
+        return out
+    }
+
+    /**
+     * 分页取早于 [beforeMs] 的最新 [limit] 条，时间倒序。
+     *
+     * 列表视图滑到底部时用它加载更早的一批；返回空说明已经到最早的记录。
+     */
+    @Synchronized
+    fun recentBefore(beforeMs: Long, limit: Int): List<PowerSample> {
+        if (ring.count == 0 || limit <= 0) return emptyList()
+        // 二分找第一个时间戳 >= beforeMs 的索引，[0, lo) 都更早
+        var lo = 0
+        var hi = ring.count
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (ring.timeAt(mid) >= beforeMs) hi = mid else lo = mid + 1
+        }
+        if (lo == 0) return emptyList()
+        val start = (lo - limit).coerceAtLeast(0)
+        val out = ArrayList<PowerSample>(lo - start)
+        for (i in lo - 1 downTo start) out.add(ring.sampleAt(i))
         return out
     }
 }

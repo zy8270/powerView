@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,7 +47,9 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,6 +57,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rnzhy.powerview.ui.theme.CodeColors
@@ -68,6 +72,9 @@ private data class ChartData(
     val spanMinutes: Long,
     val totalCount: Int,
 )
+
+/** 列表分页大小：首屏一批，之后每滑到底部追加一批。 */
+private const val LIST_BATCH = 200
 
 @Composable
 fun PowerScreen(
@@ -442,14 +449,64 @@ private fun WindowSelector(
     }
 }
 
-/** 列表视图：横向可滚动，容纳全部字段。 */
+/**
+ * 列表视图：横向可滚动容纳全部字段，纵向**无限滚动**——
+ * 最新一页先加载，滑到底部自动追加更早的一批，直到 24 小时内的记录取完；
+ * 新样本到达时插到顶部，已加载的历史不会被挤掉。
+ */
 @Composable
 private fun SampleList(version: Int, scale: DisplayScale, unitMa: Boolean) {
-    val rows by produceState(initialValue = emptyList<PowerSample>(), version) {
-        value = PowerRecorder.recent(limit = 200)
-    }
+    var rows by remember { mutableStateOf(emptyList<PowerSample>()) }
+    var reachedOldest by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    val currentRows by rememberUpdatedState(rows)
+    // 加载中锁：snapshotFlow 的触发比状态更新快，防止同一批连拉两次
+    val loading = remember { mutableStateOf(false) }
     val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
     val hScroll = rememberScrollState()
+
+    // 版本自增 = 记录器有新样本。只拉比"当前最新一条"更新的插到顶部，
+    // 这样浏览历史时实时数据不会把已加载的旧记录挤掉。
+    // 带稳定 key 的 LazyColumn 会把滚动位置锚在第一可见项上——新样本插进顶部后
+    // 用户仍停在原来那行，看起来像"列表不动了"；所以停在绝对顶部时主动跳回
+    // item 0 跟随最新，往下翻过就保持锚点不动。
+    LaunchedEffect(version) {
+        if (PowerRecorder.size() == 0) {
+            rows = emptyList()
+            reachedOldest = false
+            return@LaunchedEffect
+        }
+        val newest = rows.firstOrNull()?.timestamp
+        val fresh = if (newest == null) {
+            PowerRecorder.recent(limit = LIST_BATCH)
+        } else {
+            PowerRecorder.recentAfter(newest, limit = LIST_BATCH)
+        }
+        if (fresh.isNotEmpty()) {
+            val wasAtTop = listState.firstVisibleItemIndex == 0 &&
+                listState.firstVisibleItemScrollOffset == 0
+            rows = fresh + rows
+            if (wasAtTop) listState.scrollToItem(0)
+        }
+    }
+
+    // 无限滚动：可见项接近已加载列表的末尾（即更早的方向）就再取一批
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+            .collect { lastVisible ->
+                val loaded = currentRows.size
+                if (loaded == 0 || reachedOldest || loading.value) return@collect
+                if (lastVisible < loaded - 30) return@collect
+                loading.value = true
+                val older = PowerRecorder.recentBefore(currentRows.last().timestamp, LIST_BATCH)
+                if (older.isEmpty()) {
+                    reachedOldest = true
+                } else {
+                    rows = currentRows + older
+                }
+                loading.value = false
+            }
+    }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = CodeColors.Panel),
@@ -473,8 +530,9 @@ private fun SampleList(version: Int, scale: DisplayScale, unitMa: Boolean) {
                 if (rows.isEmpty()) {
                     EmptyHint("暂无记录")
                 } else {
-                    LazyColumn(modifier = Modifier.heightIn(max = 380.dp)) {
-                        items(rows) { sample ->
+                    // key 用时间戳（记录器保证单调唯一），实时数据插队时滚动位置不跳
+                    LazyColumn(state = listState, modifier = Modifier.heightIn(max = 380.dp)) {
+                        items(rows, key = { it.timestamp }) { sample ->
                             Row(
                                 Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -511,6 +569,21 @@ private fun SampleList(version: Int, scale: DisplayScale, unitMa: Boolean) {
                                 )
                             }
                             HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.4f))
+                        }
+                        item(key = "footer") {
+                            Text(
+                                text = if (reachedOldest) {
+                                    "已到最早的记录（最多保留 24 小时）"
+                                } else {
+                                    "继续下滑加载更早的记录…"
+                                },
+                                color = CodeColors.Comment,
+                                fontSize = 9.5.sp,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 10.dp),
+                            )
                         }
                     }
                 }
