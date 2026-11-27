@@ -55,9 +55,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rnzhy.powerview.ui.theme.CodeColors
@@ -244,21 +247,22 @@ fun PowerScreen(
 
 @Composable
 private fun StatusBar(running: Boolean) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            Modifier
-                .size(7.dp)
-                .clip(CircleShape)
-                .background(if (running) CodeColors.Charging else CodeColors.TextDim),
-        )
-        Spacer(Modifier.width(6.dp))
-        Text(
-            text = if (running) "采样中 · 点击功率数字进入全屏" else "已停止",
-            color = CodeColors.TextDim,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-        )
+    val dotColor = if (running) CodeColors.Charging else CodeColors.TextDim
+    val text = if (running) "采样中 · 点击功率数字进入全屏" else "已停止"
+    // 视觉重心居中：前导状态点占了一截宽度，整行直接居中会让文字本体偏左；
+    // 在行尾补一个等宽的透明圆点，把文字本体"顶"回视觉中心
+    val line = buildAnnotatedString {
+        withStyle(SpanStyle(color = dotColor)) { append("●") }
+        withStyle(SpanStyle(color = CodeColors.TextDim)) { append(" $text") }
+        withStyle(SpanStyle(color = Color.Transparent)) { append(" ●") }
     }
+    Text(
+        text = line,
+        fontSize = 11.sp,
+        fontFamily = FontFamily.Monospace,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 @Composable

@@ -161,18 +161,6 @@ fun PowerChart(
     val timeFormatSec = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
     Column(modifier) {
-        // 图例
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            ordered.forEach { metric ->
-                LegendDot(
-                    CodeColors.metricColor(metric, latestSample?.charging ?: true),
-                    metric.label,
-                )
-                Spacer(Modifier.width(10.dp))
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-
         Row {
             // 左侧 Y 轴刻度：每个刻度按自己的数值位置摆放（区间两端就是数据的最小/最大值）
             val axisStyle = remember {
@@ -591,21 +579,8 @@ fun MetricToggles(
     }
 }
 
-@Composable
-private fun LegendDot(color: Color, label: String) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            Modifier
-                .size(width = 12.dp, height = 3.dp)
-                .background(color, RoundedCornerShape(2.dp)),
-        )
-        Spacer(Modifier.width(4.dp))
-        Text(text = label, color = CodeColors.TextDim, fontSize = 10.sp, maxLines = 1)
-    }
-}
-
 /**
- * Y 轴区间：**当前可见的所有曲线数值的最小值~最大值，无视单位、仅映射数字**。
+ * 指标按钮，同时显示当前值。
  *
  * 例如功率 8、电量 100、电流 0.8、电压 7.6、温度 31 → 区间 0.8~100；
  * 关掉电量后 → 0.8~31。每条曲线的数值线性映射到这个区间上。
