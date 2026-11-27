@@ -87,12 +87,12 @@ fun computeEnergy(samples: List<PowerSample>, scale: DisplayScale): ChartEnergy 
     return ChartEnergy(charged, discharged)
 }
 
-/** 不足 1 Wh 时换算成 mWh，避免出现一串 0.00。 */
+/** 紧凑格式：1 位小数、数字与单位之间不加空格（充入0.1Wh 放电0.0mWh 才放得下）。 */
 fun formatEnergy(wh: Double): String =
     if (wh < 1.0) {
-        String.format(Locale.US, "%.0f mWh", wh * 1000.0)
+        String.format(Locale.US, "%.1fmWh", wh * 1000.0)
     } else {
-        String.format(Locale.US, "%.2f Wh", wh)
+        String.format(Locale.US, "%.1fWh", wh)
     }
 
 /** 单击气泡的状态：被点中的样本 + 点击坐标。 */

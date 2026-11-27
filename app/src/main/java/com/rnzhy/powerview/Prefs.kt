@@ -105,6 +105,8 @@ data class AppSettings(
     val sampleRate: SampleRate = SampleRate.NORMAL,
     /** 首页是否显示调试日志面板。 */
     val showDebugPanel: Boolean = true,
+    /** 列表视图的展示间隔：1 秒 = 每条都展示，其余按时间取整点抽样。 */
+    val listIntervalMs: Long = 1_000L,
     /** 用户主动点了"停止"。为 true 时保活机制不再自动拉起服务。 */
     val userStopped: Boolean = false,
 )
@@ -126,6 +128,7 @@ object Prefs {
     private const val KEY_RECORD = "record_enabled"
     private const val KEY_SAMPLE_RATE = "sample_rate_ms"
     private const val KEY_SHOW_DEBUG = "show_debug_panel"
+    private const val KEY_LIST_INTERVAL = "list_interval_ms"
     private const val KEY_USER_STOPPED = "user_stopped"
 
     @Volatile
@@ -177,6 +180,8 @@ object Prefs {
 
     fun setShowDebugPanel(show: Boolean) = update { it.copy(showDebugPanel = show) }
 
+    fun setListInterval(intervalMs: Long) = update { it.copy(listIntervalMs = intervalMs) }
+
     fun setUserStopped(stopped: Boolean) = update { it.copy(userStopped = stopped) }
 
     private fun update(transform: (AppSettings) -> AppSettings) {
@@ -196,6 +201,7 @@ object Prefs {
             putBoolean(KEY_RECORD, next.recordEnabled)
             putLong(KEY_SAMPLE_RATE, next.sampleRate.intervalMs)
             putBoolean(KEY_SHOW_DEBUG, next.showDebugPanel)
+            putLong(KEY_LIST_INTERVAL, next.listIntervalMs)
             putBoolean(KEY_USER_STOPPED, next.userStopped)
         }
     }

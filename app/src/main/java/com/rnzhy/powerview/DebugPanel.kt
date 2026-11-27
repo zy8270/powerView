@@ -298,8 +298,9 @@ private fun socModel(): String =
         "N/A"
     }
 
+/** 紧凑格式：1小时18分 / 23分钟（不带空格，给"已记录x小时"用）。 */
 fun formatSpan(minutes: Long): String = when {
-    minutes <= 0 -> "0 分钟"
-    minutes >= 60 -> "${minutes / 60} 小时 ${minutes % 60} 分"
-    else -> "$minutes 分钟"
+    minutes <= 0 -> "0分钟"
+    minutes >= 60 -> "${minutes / 60}小时${minutes % 60}分"
+    else -> "${minutes}分钟"
 }

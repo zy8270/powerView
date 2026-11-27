@@ -76,6 +76,15 @@ private data class ChartData(
 /** 列表分页大小：首屏一批，之后每滑到底部追加一批。 */
 private const val LIST_BATCH = 200
 
+/** 列表展示间隔候选：1 秒（每条都展示）/ 5 秒 / 10 秒 / 30 秒 / 1 分钟。 */
+private val ListIntervals = listOf(
+    "1秒" to 1_000L,
+    "5秒" to 5_000L,
+    "10秒" to 10_000L,
+    "30秒" to 30_000L,
+    "1分" to 60_000L,
+)
+
 @Composable
 fun PowerScreen(
     onEnterAod: () -> Unit,
@@ -169,6 +178,15 @@ fun PowerScreen(
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                         )
+                        Spacer(Modifier.width(7.dp))
+                        // 记录总时长（不看曲线窗口，就是落盘数据跨了多久）
+                        Text(
+                            text = "已记录${formatSpan(chartData.spanMinutes)}",
+                            color = CodeColors.TextDim,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                        )
                         Spacer(Modifier.weight(1f))
                         SegmentedToggle(
                             options = listOf("曲线", "列表"),
@@ -195,6 +213,7 @@ fun PowerScreen(
                             version = recorderVersion,
                             scale = scale,
                             unitMa = settings.currentUnitMa,
+                            intervalMs = settings.listIntervalMs,
                         )
                     }
 
@@ -349,25 +368,15 @@ private fun ChartCard(
                     maxLines = 1,
                 )
                 Spacer(Modifier.weight(1f))
+                // 紧凑格式：充入0.1Wh 放电0.0mWh——数字与单位之间不加空格才放得下
                 Text(
-                    text = "已充入 ${formatEnergy(energy.chargedWh)} · 已放电 ${formatEnergy(energy.dischargedWh)}",
+                    text = "充入${formatEnergy(energy.chargedWh)} 放电${formatEnergy(energy.dischargedWh)}",
                     color = CodeColors.TextDim,
                     fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                     softWrap = false,
-                )
-                Spacer(Modifier.width(7.dp))
-                Text(
-                    text = if (panOffsetMs > 0) {
-                        "${panOffsetMs / 60_000L} 分钟前"
-                    } else {
-                        "已记录 ${formatSpan(data.spanMinutes)}"
-                    },
-                    color = CodeColors.TextDim,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
+                    textAlign = TextAlign.End,
                 )
             }
             Spacer(Modifier.height(10.dp))
@@ -449,9 +458,17 @@ private fun WindowSelector(
  * 列表视图：横向可滚动容纳全部字段，纵向**无限滚动**——
  * 最新一页先加载，滑到底部自动追加更早的一批，直到 24 小时内的记录取完；
  * 新样本到达时插到顶部，已加载的历史不会被挤掉。
+ *
+ * 列表下方一排按钮按时间间隔抽样展示：1 秒 = 每条都展示，
+ * 5 秒 / 10 秒 / 30 秒 / 1 分 = 每个时间段里只显示最新的一条。
  */
 @Composable
-private fun SampleList(version: Int, scale: DisplayScale, unitMa: Boolean) {
+private fun SampleList(
+    version: Int,
+    scale: DisplayScale,
+    unitMa: Boolean,
+    intervalMs: Long,
+) {
     var rows by remember { mutableStateOf(emptyList<PowerSample>()) }
     var reachedOldest by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -504,6 +521,25 @@ private fun SampleList(version: Int, scale: DisplayScale, unitMa: Boolean) {
             }
     }
 
+    // 按间隔抽样：时间段对齐到墙钟（timestamp / interval），每个时间段只留
+    // 最新的一条。epoch 对齐保证翻页加载与抽样互不干扰。
+    val display = remember(rows, intervalMs) {
+        if (intervalMs <= 1_000L) {
+            rows
+        } else {
+            val out = ArrayList<PowerSample>(rows.size)
+            var lastBucket = Long.MIN_VALUE
+            for (s in rows) {
+                val bucket = s.timestamp / intervalMs
+                if (bucket != lastBucket) {
+                    out.add(s)
+                    lastBucket = bucket
+                }
+            }
+            out
+        }
+    }
+
     Card(
         colors = CardDefaults.cardColors(containerColor = CodeColors.Panel),
         shape = RoundedCornerShape(10.dp),
@@ -523,12 +559,12 @@ private fun SampleList(version: Int, scale: DisplayScale, unitMa: Boolean) {
                     ListHeaderCell("电量 %", 56.dp)
                 }
                 HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
-                if (rows.isEmpty()) {
+                if (display.isEmpty()) {
                     EmptyHint("暂无记录")
                 } else {
                     // key 用时间戳（记录器保证单调唯一），实时数据插队时滚动位置不跳
                     LazyColumn(state = listState, modifier = Modifier.heightIn(max = 380.dp)) {
-                        items(rows, key = { it.timestamp }) { sample ->
+                        items(display, key = { it.timestamp }) { sample ->
                             Row(
                                 Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -582,6 +618,23 @@ private fun SampleList(version: Int, scale: DisplayScale, unitMa: Boolean) {
                             )
                         }
                     }
+                }
+            }
+            // 展示间隔：列表下方一排按钮，默认 1 秒（每条都展示）
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(CodeColors.PanelAlt.copy(alpha = 0.5f))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                ListIntervals.forEach { (label, ms) ->
+                    WindowChip(
+                        label = label,
+                        selected = ms == intervalMs,
+                        onClick = { Prefs.setListInterval(ms) },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
         }
