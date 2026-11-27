@@ -36,9 +36,10 @@ data class PowerSample(
 
     fun absCurrentUa(scale: DisplayScale): Float = abs(currentUa) * scale.currentFactor
 
-    /** 按指标取值，统一成"用于画曲线"的数值（电压 V、电流 A、功率 W、温度 °C）。 */
+    /** 按指标取值，统一成"用于画曲线"的数值（电压 V、电流 A、功率 W、温度 °C、电量 %）。 */
     fun valueOf(metric: Metric, scale: DisplayScale): Float = when (metric) {
         Metric.POWER -> powerW(scale)
+        Metric.LEVEL -> if (levelPercent < 0) Float.NaN else levelPercent.toFloat()
         Metric.VOLTAGE -> voltageMv(scale) / 1000f
         Metric.CURRENT -> absCurrentUa(scale) / 1_000_000f
         Metric.TEMPERATURE -> temperatureC

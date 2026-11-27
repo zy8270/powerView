@@ -185,7 +185,6 @@ fun PowerScreen(
                             data = chartData,
                             settings = settings,
                             scale = scale,
-                            charging = liveInfo?.isCharging ?: true,
                             panOffsetMs = panOffsetMs,
                             onPan = { delta ->
                                 panOffsetMs = (panOffsetMs + delta).coerceIn(0L, maxPanMs)
@@ -331,7 +330,6 @@ private fun ChartCard(
     data: ChartData,
     settings: AppSettings,
     scale: DisplayScale,
-    charging: Boolean,
     panOffsetMs: Long,
     onPan: (Long) -> Unit,
 ) {
@@ -381,19 +379,17 @@ private fun ChartCard(
                     windowMs = settings.window.millis,
                     panOffsetMs = panOffsetMs,
                     scale = scale,
-                    charging = charging,
                     metrics = settings.metrics,
                     onPan = onPan,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
             Spacer(Modifier.height(10.dp))
-            // 指标勾选 + 当前值：默认功率/电压/电流，可加温度
+            // 指标勾选 + 当前值：功率常驻不在此列，可勾选电量/电压/电流/温度
             MetricToggles(
                 selected = settings.metrics,
                 current = data.samples.lastOrNull(),
                 scale = scale,
-                charging = charging,
                 onToggle = { Prefs.toggleMetric(it) },
             )
             Spacer(Modifier.height(6.dp))

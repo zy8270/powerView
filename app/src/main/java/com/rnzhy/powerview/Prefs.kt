@@ -29,18 +29,23 @@ enum class ViewMode { CHART, LIST }
 /**
  * 可在曲线上勾选的指标。
  *
- * 默认勾选功率 / 电压 / 电流，温度可选。每项自带颜色与单位，
- * 曲线、图例、右侧实时数值都从这里取，避免多处硬编码色值。
+ * 功率是主曲线**常驻**、不可关闭，所以不在勾选列表里（按钮里也没有它）；
+ * 电量顶替了原来功率按钮的位置。勾选集合允许为空——空时曲线只剩功率。
  */
 enum class Metric(val label: String, val unit: String) {
     POWER("功率", "W"),
+    LEVEL("电量", "%"),
     VOLTAGE("电压", "V"),
     CURRENT("电流", "A"),
     TEMPERATURE("温度", "°C"),
     ;
 
     companion object {
-        val Default = setOf(POWER, VOLTAGE, CURRENT)
+        /** 勾选按钮的候选集（不含功率）。 */
+        val Togglable = entries.filter { it != POWER }
+
+        /** 默认勾选：电量 + 电压 + 电流。 */
+        val Default = setOf(LEVEL, VOLTAGE, CURRENT)
     }
 }
 
@@ -158,10 +163,10 @@ object Prefs {
 
     fun setViewMode(mode: ViewMode) = update { it.copy(viewMode = mode) }
 
-    /** 至少保留一项，否则曲线区域会变成空白。 */
+    /** 功率常驻不可关，勾选集合允许为空（空时曲线只剩功率）。 */
     fun toggleMetric(metric: Metric) = update { current ->
         val next = if (metric in current.metrics) current.metrics - metric else current.metrics + metric
-        current.copy(metrics = if (next.isEmpty()) current.metrics else next)
+        current.copy(metrics = next)
     }
 
     fun setKeepAlive(enabled: Boolean) = update { it.copy(keepAlive = enabled) }
@@ -197,11 +202,17 @@ object Prefs {
 
     private fun read(context: Context): AppSettings {
         val p = context.getSharedPreferences(NAME, Context.MODE_PRIVATE)
-        val metrics = p.getStringSet(KEY_METRICS, null)
+        val stored = p.getStringSet(KEY_METRICS, null)
             ?.mapNotNull { name -> Metric.entries.firstOrNull { it.name == name } }
             ?.toSet()
-            ?.takeIf { it.isNotEmpty() }
+            ?.minus(Metric.POWER)   // 功率已改为常驻，不再属于勾选集合
             ?: Metric.Default
+        // 旧默认（功率/电压/电流）映射后只剩电压+电流——把电量补上（新特性默认可见）
+        val metrics = if (stored == setOf(Metric.VOLTAGE, Metric.CURRENT)) {
+            Metric.Default
+        } else {
+            stored
+        }
         return AppSettings(
             dualCell = p.getBoolean(KEY_DUAL_CELL, false),
             currentUnitMa = p.getBoolean(KEY_UNIT_MA, false),

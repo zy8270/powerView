@@ -47,7 +47,9 @@ object CodeColors {
     val PowerLineDischargeBright = Color(0xFFFF5252)
     val VoltageLine = Color(0xFFCE9178)
     val CurrentLine = Color(0xFFB5CEA8)
-    /** 温度线：紫罗兰，和其余三条区分明显。 */
+    /** 电量曲线：绿色。 */
+    val LevelLine = Color(0xFF66BB6A)
+    /** 温度线：紫罗兰，和其余曲线区分明显。 */
     val TemperatureLine = Color(0xFFB48EAD)
     val Grid = Color(0xFF1F1F1F)
     val GridAxis = Color(0xFF3A3A3C)
@@ -62,6 +64,7 @@ object CodeColors {
     /** 每个指标对应的曲线颜色。 */
     fun metricColor(metric: Metric, charging: Boolean) = when (metric) {
         Metric.POWER -> powerLineFor(charging)
+        Metric.LEVEL -> LevelLine
         Metric.VOLTAGE -> VoltageLine
         Metric.CURRENT -> CurrentLine
         Metric.TEMPERATURE -> TemperatureLine
