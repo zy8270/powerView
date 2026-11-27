@@ -2,11 +2,14 @@ package com.rnzhy.powerview
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -41,12 +44,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -63,8 +68,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.rnzhy.powerview.ui.theme.CodeColors
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -689,6 +697,22 @@ private fun SettingsPanel(
     var showClearConfirm by remember { mutableStateOf(false) }
     var permissionDialog by remember { mutableStateOf<OverlayPermissionCase?>(null) }
 
+    // 数据导出：导出中置位后按钮文字变「导出中…」；旧系统需要存储权限
+    val exportScale = remember(settings.dualCell, settings.currentUnitMa) {
+        DisplayScale.of(settings)
+    }
+    val exporting = remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val storageLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            scope.launch { runExport(context, exportScale, exporting) }
+        } else {
+            Toast.makeText(context, "未授予存储权限，无法导出", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     // 每次进入抽屉/回到前台都重新问一次系统
     var overlayGranted by remember { mutableStateOf(canDrawOverlays(context)) }
     LaunchedEffect(settings.overlayEnabled) {
@@ -881,6 +905,30 @@ private fun SettingsPanel(
                 )
                 HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
                 ActionRow(
+                    title = "导出数据",
+                    subtitle = "CSV 保存到系统下载文件夹",
+                    actionText = if (exporting.value) "导出中…" else "导出",
+                    onClick = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            // Android 10+ 走 MediaStore，无需存储权限
+                            startExport(context, exportScale, exporting, scope)
+                        } else {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                startExport(context, exportScale, exporting, scope)
+                            } else {
+                                storageLauncher.launch(
+                                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                )
+                            }
+                        }
+                    },
+                )
+                HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+                ActionRow(
                     title = "清除数据",
                     subtitle = "删除已记录的曲线，不可恢复",
                     actionText = "清除",
@@ -1019,6 +1067,40 @@ private fun openOverlaySettings(context: Context) {
 private fun appVersionCode(context: Context): Long = runCatching {
     context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
 }.getOrDefault(0L)
+
+/**
+ * 导出入口：Android 10+ 走 MediaStore 无需权限；7~9 需要存储权限，
+ * 由调用方先用 [storageLauncher] 申请，授权后再调本函数。
+ */
+private fun startExport(
+    context: Context,
+    scale: DisplayScale,
+    exporting: MutableState<Boolean>,
+    scope: CoroutineScope,
+) {
+    if (exporting.value) return
+    if (PowerRecorder.size() == 0) {
+        Toast.makeText(context, "没有可导出的记录", Toast.LENGTH_SHORT).show()
+        return
+    }
+    scope.launch {
+        runExport(context, scale, exporting)
+    }
+}
+
+private suspend fun runExport(
+    context: Context,
+    scale: DisplayScale,
+    exporting: MutableState<Boolean>,
+) {
+    exporting.value = true
+    try {
+        val result = DataExporter.exportToDownloads(context, scale)
+        Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+    } finally {
+        exporting.value = false
+    }
+}
 
 /** 本项目在 GitHub 上的位置：署名点击跳这里。 */
 private const val POWERVIEW_REPO_URL = "https://github.com/zy8270/powerView"

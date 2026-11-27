@@ -422,6 +422,14 @@ object PowerRecorder {
         return out
     }
 
+    /** 导出用：按时间正序（最旧在前）取当前保留的全部记录。 */
+    @Synchronized
+    fun all(): List<PowerSample> {
+        val out = ArrayList<PowerSample>(ring.count)
+        for (i in 0 until ring.count) out.add(ring.sampleAt(i))
+        return out
+    }
+
     /**
      * 分页取比 [afterMs] **新**的记录，最多 [limit] 条，时间倒序（最新的在最前）。
      *
