@@ -407,15 +407,6 @@ data class PlugScale(
         /** 未定标前的默认猜测：市电插座最常见的 0.01 档。 */
         val Guess = PlugScale(0.01f, 0.01f, 0.01f)
     }
-
-    fun apply(rawVoltage: Int, rawCurrent: Int, rawPower: Int): PlugReading = PlugReading(
-        voltageV = rawVoltage * voltageFactor,
-        currentA = rawCurrent * currentFactor,
-        powerW = rawPower * powerFactor,
-        rawVoltage = rawVoltage,
-        rawCurrent = rawCurrent,
-        rawPower = rawPower,
-    )
 }
 
 /**

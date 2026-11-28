@@ -28,9 +28,12 @@ data class PlugProfile(
     val electricCurrentPiid: Int,
     val temperatureSiid: Int,
     val temperaturePiid: Int,
-    /** 功率换算系数（物理 W = raw × powerScale）。spec comment 里带"单位0.01w"这类
-     *  提示时用它，否则默认 0.01（米家计量插座的惯例档位）。 */
+    /** 功率换算系数（物理 W = raw × powerScale）。0 = spec 未给出，走启发式/默认。 */
     val powerScale: Float,
+    /** 电压换算系数（物理 V = raw × voltageScale）。0 = 未知。 */
+    val voltageScale: Float,
+    /** 电流换算系数（物理 A = raw × currentScale）。0 = 未知。 */
+    val currentScale: Float,
 ) {
     /** 是否带功率计量（只把带计量的插座列为可采集设备）。 */
     val hasMetering: Boolean
@@ -94,6 +97,8 @@ object MiSpec {
         var tempSiid = -1
         var tempPiid = -1
         var powerScale = 0f   // 0 = spec 没给提示，走默认
+        var voltageScale = 0f
+        var currentScale = 0f
 
         val services = root.optJSONArray("services") ?: return null
         for (i in 0 until services.length()) {
@@ -122,9 +127,11 @@ object MiSpec {
                     }
                     name == "voltage" && voltagePiid < 0 -> {
                         voltageSiid = siid; voltagePiid = piid
+                        voltageScale = scaleHintFrom(prop)
                     }
                     name == "electric-current" && currentPiid < 0 -> {
                         currentSiid = siid; currentPiid = piid
+                        currentScale = scaleHintFrom(prop)
                     }
                     name == "temperature" && tempPiid < 0 -> {
                         tempSiid = siid; tempPiid = piid
@@ -141,18 +148,27 @@ object MiSpec {
             electricCurrentSiid = currentSiid, electricCurrentPiid = currentPiid,
             temperatureSiid = tempSiid, temperaturePiid = tempPiid,
             powerScale = if (powerScale > 0f) powerScale else 0.01f,
+            voltageScale = voltageScale,
+            currentScale = currentScale,
         )
         return if (profile.hasMetering && profile.switchPiid > 0) profile else null
     }
 
     /**
-     * 从 spec 属性的 comment/unit 里挖换算提示，如「电功率(单位0.01w)」→ 0.01。
-     * 没有数字提示返回 0（上层用默认）。
+     * 从 spec 属性推导换算系数。
+     *
+     * 优先级：unit 是物理单位（V/A/watt 等）→ 系数 1.0（数值本身就是物理量，
+     * 实测 jdls1 电压 225 即 225V、电流 0.07 即 0.07A、cuco v3 功率即瓦特）；
+     * 其次看 comment/description 里的数字提示（如「单位0.01w」→ 0.01）；
+     * 都没有 → 0（上层按启发式/默认处理）。
      */
     private fun scaleHintFrom(prop: org.json.JSONObject): Float {
-        val text = (prop.optString("comment") + " " + prop.optString("unit") + " " +
-            prop.optString("description")).lowercase()
+        val unit = prop.optString("unit").lowercase()
+        if (unit in PHYSICAL_UNITS) return 1f
+        val text = (prop.optString("comment") + " " + prop.optString("description")).lowercase()
         val match = Regex("""0\.(0*1)""").find(text) ?: return 0f
         return match.value.toFloatOrNull() ?: 0f
     }
+
+    private val PHYSICAL_UNITS = setOf("v", "a", "watt", "w")
 }

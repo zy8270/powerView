@@ -529,9 +529,12 @@ private fun PlugDeviceRow(
                     if (r == null) {
                         "${it.transport}${it.error?.let { e -> " · $e" } ?: ""}"
                     } else {
-                        String.format(java.util.Locale.US, "%.1f", r.powerW) + "W · " +
-                            String.format(java.util.Locale.US, "%.1f", r.voltageV) + "V · " +
-                            String.format(java.util.Locale.US, "%.3f", r.currentA) + "A · " + it.transport +
+                        // 电压/电流属性可能不存在（如 cuco v3），NaN 显示为「—」
+                        fun f(v: Float, fmt: String, suffix: String): String =
+                            if (v.isNaN()) "—$suffix" else String.format(java.util.Locale.US, fmt, v) + suffix
+                        f(r.powerW, "%.1f", "W") + " · " +
+                            f(r.voltageV, "%.1f", "V") + " · " +
+                            f(r.currentA, "%.3f", "A") + " · " + it.transport +
                             (it.rttMs.takeIf { ms -> ms > 0 }?.let { ms -> " ${ms}ms" } ?: "")
                     }
                 } ?: device.model
@@ -598,10 +601,12 @@ private fun CalibrateDialog(
 ) {
     val reading = live?.reading
     var voltageText by remember {
-        mutableStateOf(reading?.let { String.format(java.util.Locale.US, "%.1f", it.voltageV) } ?: "")
+        mutableStateOf(reading?.voltageV?.takeUnless { it.isNaN() }
+            ?.let { String.format(java.util.Locale.US, "%.1f", it) } ?: "")
     }
     var currentText by remember {
-        mutableStateOf(reading?.let { String.format(java.util.Locale.US, "%.3f", it.currentA) } ?: "")
+        mutableStateOf(reading?.currentA?.takeUnless { it.isNaN() }
+            ?.let { String.format(java.util.Locale.US, "%.3f", it) } ?: "")
     }
     AlertDialog(
         onDismissRequest = onDismiss,

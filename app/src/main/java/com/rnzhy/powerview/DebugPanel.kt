@@ -236,12 +236,12 @@ private fun buildDebugLines(
         if (r != null) {
             lines += DebugLine(
                 key = "p.voltage",
-                value = String.format(Locale.US, "%.1f V", r.voltageV),
+                value = if (r.voltageV.isNaN()) "\"不支持\"" else String.format(Locale.US, "%.1f V", r.voltageV),
                 comment = "raw=${r.rawVoltage}",
             )
             lines += DebugLine(
                 key = "p.current",
-                value = String.format(Locale.US, "%.3f A", r.currentA),
+                value = if (r.currentA.isNaN()) "\"不支持\"" else String.format(Locale.US, "%.3f A", r.currentA),
                 comment = "raw=${r.rawCurrent}",
             )
             lines += DebugLine(

@@ -186,9 +186,15 @@ object PlugManager {
 
         fun raw(siid: Int, piid: Int): Int = (values[siid to piid] as? Number)?.toInt() ?: -1
 
-        val rawPower = raw(profile.powerSiid, profile.powerPiid)
-        val rawVoltage = raw(profile.voltageSiid, profile.voltagePiid)
-        val rawCurrent = raw(profile.electricCurrentSiid, profile.electricCurrentPiid)
+        // spec 里没有的属性 raw 记 -1，换算后呈 NaN——UI 显示"不支持"而不是假 0
+        // （如 cuco.plug.v3 标准spec 就没有电压/电流属性）
+        val hasPower = profile.powerPiid > 0
+        val hasVoltage = profile.voltagePiid > 0
+        val hasCurrent = profile.electricCurrentPiid > 0
+        val rawPowerNum = if (hasPower) values[profile.powerSiid to profile.powerPiid] as? Number else null
+        val rawPower = rawPowerNum?.toInt() ?: -1
+        val rawVoltage = if (hasVoltage) raw(profile.voltageSiid, profile.voltagePiid) else -1
+        val rawCurrent = if (hasCurrent) raw(profile.electricCurrentSiid, profile.electricCurrentPiid) else -1
         val rawTemp = raw(profile.temperatureSiid, profile.temperaturePiid)
         // 开关是 bool 属性，但不少固件/云通道返回 0/1 整数，两种都要认
         val switchOn = when (val v = values[profile.switchSiid to profile.switchPiid]) {
@@ -198,10 +204,15 @@ object PlugManager {
         }
 
         val scale = resolveScale(device.did, rawVoltage, rawCurrent, rawPower, profile)
-        val reading = scale.apply(
-            rawVoltage.coerceAtLeast(0),
-            rawCurrent.coerceAtLeast(0),
-            rawPower.coerceAtLeast(0),
+        // 功率可能是小数（cuco v3 是 float 瓦特），别在取整时丢掉
+        val powerW = if (hasPower) (rawPowerNum?.toDouble() ?: 0.0).toFloat() * scale.powerFactor else Float.NaN
+        val reading = PlugReading(
+            voltageV = if (hasVoltage && rawVoltage >= 0) rawVoltage * scale.voltageFactor else Float.NaN,
+            currentA = if (hasCurrent && rawCurrent >= 0) rawCurrent * scale.currentFactor else Float.NaN,
+            powerW = powerW,
+            rawVoltage = rawVoltage,
+            rawCurrent = rawCurrent,
+            rawPower = rawPower,
         )
         val temperature = if (rawTemp >= 0 && rawTemp < 255) rawTemp.toFloat() else Float.NaN
 
@@ -222,9 +233,10 @@ object PlugManager {
         if (Prefs.settings.value.plugRecordEnabled) {
             recorder(device.did).add(
                 timestamp = now,
-                voltageMv = (reading.voltageV * 1000).toInt(),
-                currentUa = (reading.currentA * 1_000_000).toInt(),
-                powerW = reading.powerW,
+                // 设备不支持的属性记 -1（曲线/列表按 NaN 处理，不画假 0 线）
+                voltageMv = if (reading.voltageV.isNaN()) -1 else (reading.voltageV * 1000).toInt(),
+                currentUa = if (reading.currentA.isNaN()) -1 else (reading.currentA * 1_000_000).toInt(),
+                powerW = if (reading.powerW.isNaN()) 0f else reading.powerW,
                 switchOn = switchOn ?: (reading.powerW > 0.5f),
             )
             _version.value = _version.value + 1
@@ -258,7 +270,7 @@ object PlugManager {
 
     // ---------------------------------------------------------------- 定标
 
-    /** 读该设备的刻度系数（含自动推断与手动校准的合成逻辑）。 */
+    /** 读该设备的刻度系数（spec 显式给定 > 手动校准 > 自动推断）。 */
     private fun resolveScale(
         did: String,
         rawVoltage: Int,
@@ -269,19 +281,32 @@ object PlugManager {
         val manual = loadManualScale(did)
         if (manual != null) return manual
 
-        // 功率刻度：spec comment 的提示最可靠（如"单位0.01w"），没有就用惯例 0.01
-        val pFactor = profile.powerScale
-        val vFactor = PlugScaler.guessVoltage(rawVoltage)
-        val v = vFactor?.let { rawVoltage * it } ?: -1f
-        val iFactor = PlugScaler.guessCurrent(rawCurrent, v, rawPower * pFactor)
+        // 功率：spec 的 unit/comment 是最可靠依据（unit=watt→1.0，"单位0.01w"→0.01）
+        val pFactor = if (profile.powerScale > 0f) profile.powerScale else 0.01f
+        val p = rawPower * pFactor
+        // 电压/电流：spec 给了 unit 用 spec；否则按读数推断（市电 180~250V 档位、
+        // V×I≈P 一致性）；推断不出用 0.01 兜底
+        val vFactor = if (profile.voltageScale > 0f) {
+            profile.voltageScale
+        } else {
+            PlugScaler.guessVoltage(rawVoltage) ?: PlugScale.Guess.voltageFactor
+        }
+        val v = rawVoltage * vFactor
+        val iFactor = if (profile.currentScale > 0f) {
+            profile.currentScale
+        } else {
+            PlugScaler.guessCurrent(rawCurrent, v, p) ?: PlugScale.Guess.currentFactor
+        }
         val scale = PlugScale(
-            voltageFactor = vFactor ?: PlugScale.Guess.voltageFactor,
-            currentFactor = iFactor ?: PlugScale.Guess.currentFactor,
+            voltageFactor = vFactor,
+            currentFactor = iFactor,
             powerFactor = pFactor,
         )
-        // 只有电压和电流**都有真实读数**时才落盘：插座关闭时电流为 0，
-        // 半成品系数一旦存了，之后接上负载也不会重算
-        if (rawVoltage > 0 && rawCurrent > 0) saveManualScale(did, scale)
+        // spec 显式给全的（如 jdls1/cuco v3）直接落盘；靠读数推断的要等电压、电流
+        // **都有真实读数**才落盘——插座关闭时电流为 0，半成品系数存了就不会重算了
+        val vKnown = profile.voltageScale > 0f || rawVoltage > 0
+        val iKnown = profile.currentScale > 0f || rawCurrent > 0
+        if (vKnown && iKnown) saveManualScale(did, scale)
         return scale
     }
 
@@ -306,7 +331,14 @@ object PlugManager {
         saveManualScale(did, next)
         // 立即用新系数刷新展示（换算历史曲线没必要：记录是原始读数在采样时按
         // 当时系数换算成 mV/µA 落盘的，物理量已定，不受后来校准影响）
-        val newReading = next.apply(reading.rawVoltage, reading.rawCurrent, reading.rawPower)
+        val newReading = PlugReading(
+            voltageV = if (reading.rawVoltage >= 0) reading.rawVoltage * next.voltageFactor else Float.NaN,
+            currentA = if (reading.rawCurrent >= 0) reading.rawCurrent * next.currentFactor else Float.NaN,
+            powerW = reading.powerW,
+            rawVoltage = reading.rawVoltage,
+            rawCurrent = reading.rawCurrent,
+            rawPower = reading.rawPower,
+        )
         pushLive(did, old.copy(reading = newReading))
     }
 

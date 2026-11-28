@@ -501,7 +501,7 @@ private fun PlugHeadline(
 ) {
     // 采样还没回来时用最近一条落盘记录兜底显示
     val powerText = live?.reading?.let {
-        String.format(Locale.US, "%.2f", it.powerW)
+        if (it.powerW.isNaN()) "--.--" else String.format(Locale.US, "%.2f", it.powerW)
     } ?: fallbackSample?.let {
         String.format(Locale.US, "%.2f", it.rawPowerW)
     } ?: "--.--"
@@ -551,15 +551,15 @@ private fun PlugHeadline(
     }
 }
 
-/** 曲线可见指标：电池用设置全集；插座只有电压/电流（+设备支持的温度），电量不适用。 */
+/** 曲线可见指标：电池用设置全集；插座按设备能力裁剪（电量不适用，无电压/电流属性的型号如 cuco v3 不显示）。 */
 private fun visibleMetrics(
     settings: AppSettings,
     profile: PlugProfile?,
 ): Set<Metric> {
     val available = buildSet {
-        add(Metric.VOLTAGE)
-        add(Metric.CURRENT)
-        if (profile?.temperaturePiid != null && profile.temperaturePiid > 0) add(Metric.TEMPERATURE)
+        if (profile == null || profile.voltagePiid > 0) add(Metric.VOLTAGE)
+        if (profile == null || profile.electricCurrentPiid > 0) add(Metric.CURRENT)
+        if (profile != null && profile.temperaturePiid > 0) add(Metric.TEMPERATURE)
     }
     return settings.metrics intersect available
 }
@@ -894,11 +894,14 @@ private fun SampleList(
                                     bold = true,
                                 )
                                 ListCell(
-                                    String.format(Locale.US, "%.3f", sample.voltageMv(scale) / 1000f),
+                                    if (sample.rawVoltageMv < 0) "--"
+                                    else String.format(Locale.US, "%.3f", sample.voltageMv(scale) / 1000f),
                                     62.dp,
                                     CodeColors.VoltageLine,
                                 )
-                                val currentText = if (unitMa) {
+                                val currentText = if (sample.currentUa < 0) {
+                                    "--"
+                                } else if (unitMa) {
                                     String.format(Locale.US, "%.1f", sample.absCurrentUa(scale) / 1000f)
                                 } else {
                                     String.format(Locale.US, "%.0f", sample.absCurrentUa(scale))
