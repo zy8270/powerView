@@ -39,8 +39,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -67,7 +65,7 @@ import kotlinx.coroutines.launch
  * 小米账号 / 插座管理页。
  *
  * 三步状态机：未登录（登录按钮）→ WebView 授权 → 已登录（设备管理）。
- * 设备管理里可刷新设备、开/关插座、切换「当前曲线」的插座、手动校准刻度。
+ * 设备管理里可刷新设备、开/关插座、切换「当前曲线」的插座。
  */
 @Composable
 fun MiAccountScreen(onClose: () -> Unit) {
@@ -80,7 +78,6 @@ fun MiAccountScreen(onClose: () -> Unit) {
     var refreshing by remember { mutableStateOf(false) }
     var refreshMessage by remember { mutableStateOf("") }
     var showLogoutConfirm by remember { mutableStateOf(false) }
-    var calibrateTarget by remember { mutableStateOf<MiDevice?>(null) }
 
     val devices by PlugManager.devices.collectAsState()
     val liveMap by PlugManager.live.collectAsState()
@@ -395,7 +392,6 @@ fun MiAccountScreen(onClose: () -> Unit) {
                                                 }
                                             }
                                         },
-                                        onCalibrate = { calibrateTarget = device },
                                     )
                                 }
                             }
@@ -419,7 +415,7 @@ fun MiAccountScreen(onClose: () -> Unit) {
                             Text(
                                 text = "· 采样频率跟随设置抽屉里的「采样频率」，局域网直连时即为设备支持的最快读取速度\n" +
                                     "· 选中某台插座后，首页曲线/列表切换为该插座的数据，电池记录不受影响\n" +
-                                    "· 电压/电流刻度按读数自动识别；若与实际不符，可在设备行「校准」里手动修正",
+                                    "· 开关点击立即下发指令，状态显示可能因瞬时网络波动延迟一拍",
                                 color = CodeColors.TextDim,
                                 fontSize = 10.5.sp,
                                 lineHeight = 16.sp,
@@ -453,23 +449,6 @@ fun MiAccountScreen(onClose: () -> Unit) {
             },
         )
     }
-
-    calibrateTarget?.let { device ->
-        CalibrateDialog(
-            device = device,
-            live = liveMap[device.did],
-            onDismiss = { calibrateTarget = null },
-            onConfirm = { voltageText, currentText ->
-                calibrateTarget = null
-                val v = voltageText.toFloatOrNull() ?: 0f
-                val a = currentText.toFloatOrNull() ?: 0f
-                if (v > 0 || a > 0) {
-                    PlugManager.calibrate(device.did, v, a)
-                    Toast.makeText(context, "校准已保存", Toast.LENGTH_SHORT).show()
-                }
-            },
-        )
-    }
 }
 
 private enum class Step { LOGGED_OUT, WEB, MANAGE }
@@ -483,7 +462,6 @@ private fun PlugDeviceRow(
     isActive: Boolean,
     onSelect: () -> Unit,
     onSwitch: (Boolean) -> Unit,
-    onCalibrate: () -> Unit,
 ) {
     Column(Modifier.padding(vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -544,19 +522,6 @@ private fun PlugDeviceRow(
             }
             Spacer(Modifier.width(8.dp))
             Text(
-                text = "校准",
-                color = CodeColors.Constant,
-                fontSize = 11.sp,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(
-                        indication = null,
-                        interactionSource = remember { MutableInteractionSource() },
-                        onClick = onCalibrate,
-                    )
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-            )
-            Text(
                 text = if (isActive) "已选中" else "选为曲线",
                 color = if (isActive) CodeColors.TextDim else CodeColors.Accent,
                 fontSize = 11.sp,
@@ -587,73 +552,6 @@ private fun switchColorsMi() = androidx.compose.material3.SwitchDefaults.colors(
     uncheckedTrackColor = androidx.compose.ui.graphics.Color(0xFF3A3A3E),
     uncheckedBorderColor = androidx.compose.ui.graphics.Color.Transparent,
 )
-
-// ------------------------------------------------------------------ 校准弹窗
-
-@Composable
-private fun CalibrateDialog(
-    device: MiDevice,
-    live: PlugLive?,
-    onDismiss: () -> Unit,
-    onConfirm: (String, String) -> Unit,
-) {
-    val reading = live?.reading
-    var voltageText by remember {
-        mutableStateOf(reading?.voltageV?.takeUnless { it.isNaN() }
-            ?.let { String.format(java.util.Locale.US, "%.1f", it) } ?: "")
-    }
-    var currentText by remember {
-        mutableStateOf(reading?.currentA?.takeUnless { it.isNaN() }
-            ?.let { String.format(java.util.Locale.US, "%.3f", it) } ?: "")
-    }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = CodeColors.PanelAlt,
-        title = { Text("校准「${device.name.ifEmpty { device.model }}」") },
-        text = {
-            Column {
-                Text(
-                    text = "对照万用表或米家 App，把此刻的真实电压/电流填进来" +
-                        "（留空或不改表示该项维持现状）。原始读数：" +
-                        "raw ${reading?.rawVoltage ?: "-"} / ${reading?.rawCurrent ?: "-"}。",
-                    color = CodeColors.TextDim,
-                    fontSize = 11.sp,
-                    lineHeight = 16.sp,
-                )
-                Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = voltageText,
-                    onValueChange = { voltageText = it },
-                    label = { Text("实际电压 (V)") },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = CodeColors.Accent,
-                        cursorColor = CodeColors.Text,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = currentText,
-                    onValueChange = { currentText = it },
-                    label = { Text("实际电流 (A)") },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = CodeColors.Accent,
-                        cursorColor = CodeColors.Text,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onConfirm(voltageText, currentText) }) { Text("保存") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
-    )
-}
 
 // ------------------------------------------------------------------ OAuth WebView
 

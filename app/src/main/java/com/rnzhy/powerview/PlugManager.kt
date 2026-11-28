@@ -192,7 +192,23 @@ object PlugManager {
 
         val now = System.currentTimeMillis()
         if (values == null) {
-            pushLive(device.did, PlugLive(device.did, null, null, Float.NaN, "离线", 0, now, error))
+            // 读取失败时保留上一次的开关状态与读数、只把通道标成离线：如果推一条
+            // 空 live，设备页的开关会立刻弹回"关"（读成功又弹回来），看起来就是
+            // 开关在乱闪
+            val prev = _live.value[device.did]
+            pushLive(
+                device.did,
+                PlugLive(
+                    did = device.did,
+                    switchOn = prev?.switchOn,
+                    reading = prev?.reading,
+                    temperatureC = prev?.temperatureC ?: Float.NaN,
+                    transport = "离线",
+                    rttMs = 0,
+                    timestamp = now,
+                    error = error,
+                ),
+            )
             return
         }
 
@@ -327,44 +343,10 @@ object PlugManager {
         return scale
     }
 
-    /** 手动校准：用户输入实际电压/电流，反推系数；另一路保留现有值。 */
-    fun calibrate(did: String, actualVoltageV: Float, actualCurrentA: Float) {
-        val old = _live.value[did] ?: return
-        val reading = old.reading ?: return
-        val existing = loadManualScale(did) ?: PlugScale.Guess
-        val next = PlugScale(
-            voltageFactor = if (actualVoltageV > 0 && reading.rawVoltage > 0) {
-                actualVoltageV / reading.rawVoltage
-            } else {
-                existing.voltageFactor
-            },
-            currentFactor = if (actualCurrentA > 0 && reading.rawCurrent > 0) {
-                actualCurrentA / reading.rawCurrent
-            } else {
-                existing.currentFactor
-            },
-            powerFactor = existing.powerFactor,
-        )
-        saveManualScale(did, next)
-        // 立即用新系数刷新展示（换算历史曲线没必要：记录是原始读数在采样时按
-        // 当时系数换算成 mV/µA 落盘的，物理量已定，不受后来校准影响）
-        val newReading = PlugReading(
-            voltageV = if (reading.rawVoltage >= 0) reading.rawVoltage * next.voltageFactor else Float.NaN,
-            currentA = if (reading.rawCurrent >= 0) reading.rawCurrent * next.currentFactor else Float.NaN,
-            powerW = reading.powerW,
-            rawVoltage = reading.rawVoltage,
-            rawCurrent = reading.rawCurrent,
-            rawPower = reading.rawPower,
-        )
-        pushLive(did, old.copy(reading = newReading))
-    }
-
-    /** 清掉手动校准，回到自动推断。 */
+    /** 清掉某设备的刻度记录（回退到自动推断）。 */
     fun resetScale(did: String) {
         prefs?.edit { remove(KEY_SCALE_PREFIX + did) }
     }
-
-    fun manualScaleOf(did: String): PlugScale? = loadManualScale(did)
 
     private fun loadManualScale(did: String): PlugScale? {
         val raw = prefs?.getString(KEY_SCALE_PREFIX + did, null) ?: return null
