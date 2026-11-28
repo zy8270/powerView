@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <!-- 新图标的背景蓝：与插画左上角渐变同色，作为自适应图标前景被裁时的兜底底色 -->
-    <color name="ic_launcher_bg">#FF012688</color>
-</resources>

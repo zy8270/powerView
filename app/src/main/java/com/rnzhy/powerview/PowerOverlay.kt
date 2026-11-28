@@ -99,10 +99,12 @@ class PowerOverlay(private val context: Context) {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            // 左右 padding 必须一致：数字是视觉锚点，左右不等会让整块内容偏左。
+            // 之前是 7/5 不对称，0.0 这类短文本时空白差尤其明显。
             setPadding(
                 (7f * density).toInt(),
                 (2f * density).toInt(),
-                (5f * density).toInt(),
+                (7f * density).toInt(),
                 (2f * density).toInt(),
             )
         }
