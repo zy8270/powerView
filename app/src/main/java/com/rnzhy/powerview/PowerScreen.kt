@@ -279,16 +279,22 @@ fun PowerScreen(
 
                     when (settings.viewMode) {
                         ViewMode.CHART -> {
-                            val plugMetrics = visibleMetrics(settings, plugProfiles[activePlug?.did ?: ""])
+                            // 电池源用设置里的完整指标集；只有插座源才按设备能力裁剪
+                            // （不然电池的电量和温度曲线会被误过滤掉）
+                            val chartMetrics = if (activePlug == null) {
+                                settings.metrics
+                            } else {
+                                visibleMetrics(settings, plugProfiles[activePlug.did])
+                            }
                             ChartCard(
                                 data = chartData,
                                 settings = settings,
                                 scale = if (activePlug == null) scale else DisplayScale.Identity,
-                                metrics = plugMetrics,
+                                metrics = chartMetrics,
                                 metricCandidates = if (activePlug == null) {
                                     Metric.Togglable
                                 } else {
-                                    Metric.Togglable.filter { it in plugMetrics }
+                                    Metric.Togglable.filter { it in chartMetrics }
                                 },
                                 energyLabels = if (activePlug == null) "充入" to "放电" else "用电" to "待机",
                                 panOffsetMs = panOffsetMs,

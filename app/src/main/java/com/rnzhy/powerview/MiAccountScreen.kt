@@ -1,8 +1,16 @@
 package com.rnzhy.powerview
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Color
+import android.os.Build
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
@@ -178,24 +186,109 @@ fun MiAccountScreen(onClose: () -> Unit) {
 
             Step.WEB -> {
                 var exchanged by remember { mutableStateOf(false) }
-                MiOAuthWebView(
-                    url = webUrl,
-                    onRedirectCode = { code ->
-                        // 只处理第一次拿到的 code
-                        if (exchanged) return@MiOAuthWebView
-                        exchanged = true
-                        scope.launch {
-                            val ok = MiAccount.exchangeCode(code)
-                            if (ok) {
-                                step = Step.MANAGE
-                                Toast.makeText(context, "登录成功", Toast.LENGTH_SHORT).show()
-                            } else {
-                                step = Step.LOGGED_OUT
-                                Toast.makeText(context, "换取令牌失败，请重试", Toast.LENGTH_SHORT).show()
-                            }
+                var webError by remember { mutableStateOf<String?>(null) }
+
+                // 授权 code 统一入口：WebView 拦截 / 手动粘贴都走这里。
+                // 失败时复位 exchanged，允许换新 code 重试。
+                fun handleCode(code: String) {
+                    if (exchanged) return
+                    exchanged = true
+                    scope.launch {
+                        val ok = MiAccount.exchangeCode(code)
+                        if (ok) {
+                            step = Step.MANAGE
+                            Toast.makeText(context, "登录成功", Toast.LENGTH_SHORT).show()
+                        } else {
+                            exchanged = false
+                            Toast.makeText(context, "换取令牌失败，请重新登录再试", Toast.LENGTH_SHORT).show()
                         }
-                    },
-                )
+                    }
+                }
+
+                Column(Modifier.fillMaxSize()) {
+                    // ---------------- 浏览器兜底行 ----------------
+                    // 内置 WebView 在个别机型/页面上渲染不出来，给一条
+                    // 「复制链接 → 系统浏览器登录 → 粘贴跳转地址」的完整退路
+                    // （与 Home Assistant 官方集成的登录方式一致）
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "页面异常？",
+                            color = CodeColors.TextDim,
+                            fontSize = 10.5.sp,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "复制登录链接",
+                            color = CodeColors.Constant,
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(
+                                    indication = null,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE)
+                                            as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("url", webUrl))
+                                        Toast.makeText(
+                                            context,
+                                            "已复制登录链接，可在系统浏览器打开并登录",
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                    },
+                                )
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = "粘贴跳转地址登录",
+                            color = CodeColors.Constant,
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(
+                                    indication = null,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE)
+                                            as ClipboardManager
+                                        val text = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                                        val code = MiAccount.codeFromRedirect(text)
+                                        if (code == null) {
+                                            Toast.makeText(
+                                                context,
+                                                "剪贴板里没有 code=。请先在浏览器完成登录，登录后浏览器会跳到一个打不开的 homeassistant.local 地址，复制它的完整网址再回来粘贴",
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                        } else {
+                                            handleCode(code)
+                                        }
+                                    },
+                                )
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                        )
+                    }
+                    webError?.let {
+                        Text(
+                            text = "加载失败：$it",
+                            color = CodeColors.Discharging,
+                            fontSize = 10.5.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp),
+                        )
+                    }
+
+                    MiOAuthWebView(
+                        url = webUrl,
+                        modifier = Modifier.weight(1f),
+                        onLoadError = { webError = it },
+                        onRedirectCode = ::handleCode,
+                    )
+                }
             }
 
             Step.MANAGE -> {
@@ -561,20 +654,45 @@ private fun CalibrateDialog(
 
 // ------------------------------------------------------------------ OAuth WebView
 
-/** 授权 WebView：拦截 redirect_uri 上的 ?code= 交给上层。 */
+/**
+ * 授权 WebView：拦截 redirect_uri 上的 ?code= 交给上层。
+ *
+ * 登录页容易踩的坑一次配齐：
+ * - 默认 WebView UA 带 `; wv)` 标记，部分登录页会降级/拒绝渲染，换成普通 Chrome UA；
+ * - 深色 App 主题会触发系统 Force Dark 把白底登录页反色成一片黑，API 29+ 显式关闭；
+ * - 登录页有跨域/混合内容资源，放行避免整页加载不出来；
+ * - 必须挂 WebChromeClient，部分现代页面缺它不渲染；
+ * - 第三方 Cookie 打开（账号体系会跳多个域名）。
+ */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun MiOAuthWebView(
     url: String,
-    onRedirectCode: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    onLoadError: (String) -> Unit = {},
+    onRedirectCode: (String) -> Unit = {},
 ) {
     AndroidView(
-        modifier = Modifier.fillMaxSize(),
+        modifier = modifier,
         factory = { ctx ->
             WebView(ctx).apply {
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
-                setBackgroundColor(Color.parseColor("#000000"))
+                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                settings.javaScriptCanOpenWindowsAutomatically = true
+                settings.useWideViewPort = true
+                settings.loadWithOverviewMode = true
+                settings.userAgentString =
+                    "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; ${Build.MODEL})" +
+                    " AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    isForceDarkAllowed = false
+                }
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                setBackgroundColor(Color.WHITE)
+
+                webChromeClient = WebChromeClient()
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
@@ -592,6 +710,17 @@ private fun MiOAuthWebView(
                     override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                         if (url != null && MiAccount.isRedirectUrl(url)) {
                             MiAccount.codeFromRedirect(url)?.let(onRedirectCode)
+                        }
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?,
+                    ) {
+                        // 子资源失败不影响整页，只上报主框架错误
+                        if (request?.isForMainFrame == true) {
+                            onLoadError(error?.description?.toString() ?: "网络错误")
                         }
                     }
                 }
