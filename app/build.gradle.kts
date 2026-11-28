@@ -26,7 +26,7 @@ android {
         applicationId = "com.rnzhy.powerview"
         minSdk = 24
         targetSdk = 36
-        versionCode = 40
+        versionCode = 41
         versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

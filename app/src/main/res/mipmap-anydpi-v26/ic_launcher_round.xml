@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  自适应图标：完整图案已合成在 background 层（图案四周做了边缘像素外延，
+  与背景色严格连续，任何遮罩形状下都不会露边），foreground 留空。
+  这样比把图案放在 foreground 更稳妥——foreground 会被系统按 66.7% 安全区裁切。
+-->
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@color/ic_launcher_bg"/>
-    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+    <background android:drawable="@mipmap/ic_launcher_bg"/>
+    <foreground android:drawable="@mipmap/ic_launcher_fg"/>
 </adaptive-icon>
