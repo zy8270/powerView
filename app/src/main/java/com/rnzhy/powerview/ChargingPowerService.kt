@@ -163,9 +163,8 @@ class ChargingPowerService : Service() {
         val info = BatteryPowerReader.readPowerInfo(this)
         PowerState.update(info)
         if (info == null) return null
-        if (Prefs.settings.value.recordEnabled) {
-            PowerRecorder.add(info)
-        }
+        // 记录始终开启（不限时长、按天切分），设置里不再提供开关
+        PowerRecorder.add(info)
         val now = SystemClock.elapsedRealtime()
         if (now - lastNotify >= NOTIFY_UPDATE_MS) {
             lastNotify = now

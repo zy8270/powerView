@@ -38,6 +38,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -81,6 +82,7 @@ fun MiAccountScreen(onClose: () -> Unit) {
 
     val devices by PlugManager.devices.collectAsState()
     val liveMap by PlugManager.live.collectAsState()
+    val switchBusy by PlugManager.switchBusy.collectAsState()
 
     // 进入管理页且还没有设备清单时自动拉一次
     androidx.compose.runtime.LaunchedEffect(step) {
@@ -384,6 +386,7 @@ fun MiAccountScreen(onClose: () -> Unit) {
                                         device = device,
                                         live = liveMap[device.did],
                                         isActive = Prefs.settings.value.miActiveDid == device.did,
+                                        switching = device.did in switchBusy,
                                         onSelect = { Prefs.setMiActiveDid(device.did) },
                                         onSwitch = { on ->
                                             scope.launch {
@@ -460,6 +463,7 @@ private fun PlugDeviceRow(
     device: MiDevice,
     live: PlugLive?,
     isActive: Boolean,
+    switching: Boolean,
     onSelect: () -> Unit,
     onSwitch: (Boolean) -> Unit,
 ) {
@@ -531,14 +535,25 @@ private fun PlugDeviceRow(
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             )
             Spacer(Modifier.width(4.dp))
-            Switch(
-                checked = live?.switchOn == true,
-                // 开关命令不依赖实时读数（读不到状态也能下发指令），始终可点；
-                // 勾选态只反映最近一次已知的设备状态
-                enabled = true,
-                onCheckedChange = onSwitch,
-                colors = switchColorsMi(),
-            )
+            // 下发期间显示转圈，等回读到真实状态才切换开关位置
+            if (switching) {
+                Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(19.dp),
+                        strokeWidth = 2.dp,
+                        color = CodeColors.Accent,
+                    )
+                }
+            } else {
+                Switch(
+                    checked = live?.switchOn == true,
+                    // 开关命令不依赖实时读数（读不到状态也能下发指令），始终可点；
+                    // 勾选态只反映最近一次已知的设备状态
+                    enabled = true,
+                    onCheckedChange = onSwitch,
+                    colors = switchColorsMi(),
+                )
+            }
         }
     }
 }

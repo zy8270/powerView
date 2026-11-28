@@ -76,6 +76,10 @@ object PlugManager {
     /** 各插座最近一次读到的开关状态：瞬时读丢时沿用，避免开关位抖动把曲线分段变红。 */
     private val lastSwitch = HashMap<String, Boolean>()
 
+    /** 正在下发开关指令的设备（UI 显示转圈，避免"开了又弹回去"的抖动）。 */
+    private val _switchBusy = MutableStateFlow<Set<String>>(emptySet())
+    val switchBusy: StateFlow<Set<String>> = _switchBusy.asStateFlow()
+
     fun init(context: Context) {
         if (appContext != null) return
         appContext = context.applicationContext
@@ -262,19 +266,18 @@ object PlugManager {
             ),
         )
 
-        if (Prefs.settings.value.plugRecordEnabled) {
-            recorder(device.did).add(
-                timestamp = now,
-                // 设备不支持的属性记 Int.MIN_VALUE（电池电流本身可为负，不能用负数
-                // 哨兵，否则放电电流会被误判成"不支持"）
-                voltageMv = if (reading.voltageV.isNaN()) Int.MIN_VALUE else (reading.voltageV * 1000).toInt(),
-                currentUa = if (reading.currentA.isNaN()) Int.MIN_VALUE else (reading.currentA * 1_000_000).toInt(),
-                powerW = if (reading.powerW.isNaN()) 0f else reading.powerW,
-                switchOn = switchOn ?: (reading.powerW > 0.5f),
-                temperatureC = temperature,
-            )
-            _version.value = _version.value + 1
-        }
+        // 记录始终开启（不限时长、按天切分）
+        recorder(device.did).add(
+            timestamp = now,
+            // 设备不支持的属性记 UNSUPPORTED（电池电流本身可为负，不能用负数
+            // 哨兵，否则放电电流会被误判成"不支持"）
+            voltageMv = if (reading.voltageV.isNaN()) PowerSample.UNSUPPORTED else (reading.voltageV * 1000).toInt(),
+            currentUa = if (reading.currentA.isNaN()) PowerSample.UNSUPPORTED else (reading.currentA * 1_000_000).toInt(),
+            powerW = if (reading.powerW.isNaN()) 0f else reading.powerW,
+            switchOn = switchOn ?: (reading.powerW > 0.5f),
+            temperatureC = temperature,
+        )
+        _version.value = _version.value + 1
     }
 
     private fun pushLive(did: String, value: PlugLive) {
@@ -283,23 +286,67 @@ object PlugManager {
 
     // ---------------------------------------------------------------- 开关
 
-    /** 开/关插座：优先局域网（毫秒级），失败走云端。 */
+    /**
+     * 开/关插座。
+     *
+     * 下发期间把设备标为 busy（UI 显示转圈），并且**不**乐观改写开关状态——
+     * 之前乐观更新会让界面立刻翻转，随后采样读回旧值又翻回去，看起来就是
+     * "开了不到半秒又闪成关"。这里改为：等设备回执成功后再主动回读一次真实
+     * 状态并写进 live，界面才切换。
+     */
     suspend fun setSwitch(did: String, on: Boolean): Boolean {
         val profile = profileOf(did) ?: return false
         val device = _devices.value.firstOrNull { it.did == did } ?: return false
-        val ok = if (device.token.isNotEmpty() && device.localIp.isNotEmpty()) {
-            MiioLan.setProp(device.localIp, device.token, did, profile.switchSiid, profile.switchPiid, on) ||
+
+        _switchBusy.value = _switchBusy.value + did
+        try {
+            val ok = if (device.token.isNotEmpty() && device.localIp.isNotEmpty()) {
+                MiioLan.setProp(device.localIp, device.token, did, profile.switchSiid, profile.switchPiid, on) ||
+                    MiAccount.setProp(did, profile.switchSiid, profile.switchPiid, on)
+            } else {
                 MiAccount.setProp(did, profile.switchSiid, profile.switchPiid, on)
-        } else {
-            MiAccount.setProp(did, profile.switchSiid, profile.switchPiid, on)
-        }
-        if (ok) {
-            // 乐观更新：下一次采样会带回真实值
-            _live.value[did]?.let { old ->
-                pushLive(did, old.copy(switchOn = on))
             }
+            if (!ok) return false
+
+            // 回执成功后回读真实状态（最多重试几次），读到才更新 UI
+            repeat(4) { attempt ->
+                val values = readProps(device, profile)
+                val read = values?.let { v ->
+                    when (val raw = v[profile.switchSiid to profile.switchPiid]) {
+                        is Boolean -> raw
+                        is Number -> raw.toInt() != 0
+                        else -> null
+                    }
+                }
+                if (read != null) {
+                    lastSwitch[did] = read
+                    _live.value[did]?.let { old -> pushLive(did, old.copy(switchOn = read)) }
+                    return read == on
+                }
+                if (attempt < 3) kotlinx.coroutines.delay(400)
+            }
+            // 回读不到就按指令结果更新（下次采样会校正）
+            lastSwitch[did] = on
+            _live.value[did]?.let { old -> pushLive(did, old.copy(switchOn = on)) }
+            return true
+        } finally {
+            _switchBusy.value = _switchBusy.value - did
         }
-        return ok
+    }
+
+    /** 读一次设备属性（LAN 优先，失败走云端）。 */
+    private suspend fun readProps(
+        device: MiDevice,
+        profile: PlugProfile,
+    ): Map<Pair<Int, Int>, Any>? {
+        if (device.token.isNotEmpty() && device.localIp.isNotEmpty()) {
+            MiioLan.getProps(device.localIp, device.token, device.did, profile.propRefs)
+                ?.let { return it }
+        }
+        val refs = profile.propRefs.map { Triple(device.did, it.first, it.second) }
+        return MiAccount.getProps(refs)?.entries?.associate {
+            (it.key.second to it.key.third) to it.value
+        }
     }
 
     // ---------------------------------------------------------------- 定标
@@ -412,6 +459,14 @@ object PlugManager {
                 if (profiles.isNotEmpty()) _profiles.value = profiles
             }
         }
+    }
+
+    /** 清除全部插座的记录文件（设置里的"清除数据"用）。 */
+    fun clearAllRecords() {
+        synchronized(recorders) {
+            recorders.values.forEach { it.clear() }
+        }
+        _version.value = _version.value + 1
     }
 
     /** 登出时清空本地的插座数据（记录文件保留，由用户决定）。 */

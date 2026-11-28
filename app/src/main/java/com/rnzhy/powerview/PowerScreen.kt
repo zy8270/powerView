@@ -239,6 +239,7 @@ fun PowerScreen(
                             device = activePlug,
                             live = plugLive,
                             fallbackSample = chartData.samples.lastOrNull(),
+                            recordedText = "已记录${formatSpan(chartData.spanMinutes)}",
                             onClick = onEnterAod,
                         )
                     }
@@ -525,6 +526,7 @@ private fun PlugHeadline(
     device: MiDevice,
     live: PlugLive?,
     fallbackSample: PowerSample?,
+    recordedText: String,
     onClick: () -> Unit,
 ) {
     // 采样还没回来时用最近一条落盘记录兜底显示
@@ -541,15 +543,16 @@ private fun PlugHeadline(
             if (it.rttMs > 0) append(" ${it.rttMs}ms")
         }
     }
-    val labelColor = when (on) {
-        true -> CodeColors.Charging
-        false -> CodeColors.TextDim
-        null -> CodeColors.TextDim
-    }
+    // 已通电=蓝、已断电=红（插座只有输出语义）
     val stateText = when (on) {
-        true -> "已接通"
-        false -> "已断开"
+        true -> "已通电"
+        false -> "已断电"
         null -> ""
+    }
+    val stateColor = when (on) {
+        true -> CodeColors.PowerLine
+        false -> CodeColors.Discharging
+        null -> CodeColors.TextDim
     }
     Column(
         modifier = Modifier
@@ -578,8 +581,21 @@ private fun PlugHeadline(
                 modifier = Modifier.padding(bottom = 14.dp, start = 3.dp),
             )
         }
-        if (stateText.isNotEmpty()) {
-            Text(text = stateText, color = labelColor, fontSize = 11.sp)
+        // 状态文字（已通电/已断电）+ 右侧记录时长，与电池源同一位置
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (stateText.isNotEmpty()) {
+                Text(text = stateText, color = stateColor, fontSize = 12.sp, maxLines = 1)
+            }
+            if (recordedText.isNotEmpty()) {
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = recordedText,
+                    color = CodeColors.TextDim,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -912,12 +928,12 @@ private fun SampleList(
                                     bold = true,
                                 )
                                 ListCell(
-                                    if (sample.rawVoltageMv == Int.MIN_VALUE) "--"
+                                    if (sample.rawVoltageMv == PowerSample.UNSUPPORTED) "--"
                                     else String.format(Locale.US, "%.3f", sample.voltageMv(scale) / 1000f),
                                     62.dp,
                                     CodeColors.VoltageLine,
                                 )
-                                val currentText = if (sample.currentUa == Int.MIN_VALUE) {
+                                val currentText = if (sample.currentUa == PowerSample.UNSUPPORTED) {
                                     "--"
                                 } else if (unitMa) {
                                     String.format(Locale.US, "%.1f", sample.absCurrentUa(scale) / 1000f)
@@ -1031,6 +1047,7 @@ private fun SettingsPanel(
     val context = LocalContext.current
     var showMaHint by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var showDatePicker by remember { mutableStateOf(false) }
     var permissionDialog by remember { mutableStateOf<OverlayPermissionCase?>(null) }
 
     // 数据导出：导出中置位后按钮文字变「导出中…」；旧系统需要存储权限
@@ -1043,7 +1060,7 @@ private fun SettingsPanel(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            scope.launch { runExport(context, exportScale, exporting) }
+            showDatePicker = true
         } else {
             Toast.makeText(context, "未授予存储权限，无法导出", Toast.LENGTH_SHORT).show()
         }
@@ -1151,13 +1168,6 @@ private fun SettingsPanel(
                 )
                 HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
                 SettingSwitchRow(
-                    title = "持续记录",
-                    subtitle = "最长保留 24 小时",
-                    checked = settings.recordEnabled,
-                    onCheckedChange = { Prefs.setRecordEnabled(it) },
-                )
-                HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
-                SettingSwitchRow(
                     title = "显示调试日志",
                     subtitle = "首页底部的 power_debug.log 面板",
                     checked = settings.showDebugPanel,
@@ -1242,19 +1252,18 @@ private fun SettingsPanel(
                 HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
                 ActionRow(
                     title = "导出数据",
-                    subtitle = "CSV 保存到系统下载文件夹",
+                    subtitle = "选日期导出 Excel（每设备一个工作表）",
                     actionText = if (exporting.value) "导出中…" else "导出",
                     onClick = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            // Android 10+ 走 MediaStore，无需存储权限
-                            startExport(context, exportScale, exporting, scope)
+                            showDatePicker = true
                         } else {
                             val granted = ContextCompat.checkSelfPermission(
                                 context,
                                 android.Manifest.permission.WRITE_EXTERNAL_STORAGE
                             ) == PackageManager.PERMISSION_GRANTED
                             if (granted) {
-                                startExport(context, exportScale, exporting, scope)
+                                showDatePicker = true
                             } else {
                                 storageLauncher.launch(
                                     android.Manifest.permission.WRITE_EXTERNAL_STORAGE
@@ -1322,15 +1331,50 @@ private fun SettingsPanel(
             onDismissRequest = { showClearConfirm = false },
             containerColor = CodeColors.PanelAlt,
             title = { Text("清除所有记录？") },
-            text = { Text("将删除已保存的全部功率曲线数据（最多 24 小时），此操作不可恢复。") },
+            text = { Text("将删除已保存的全部功率曲线数据（本机电池与全部插座，不限时长），此操作不可恢复。") },
             confirmButton = {
                 TextButton(onClick = {
                     showClearConfirm = false
                     PowerRecorder.clear()
+                    PlugManager.clearAllRecords()
                 }) { Text("清除", color = CodeColors.Discharging) }
             },
             dismissButton = {
                 TextButton(onClick = { showClearConfirm = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showDatePicker) {
+        // 有数据的日子 = 电池记录 ∪ 各插座记录
+        val days = remember(showDatePicker) {
+            buildSet {
+                addAll(PowerRecorder.availableDays())
+                PlugManager.devices.value.forEach { addAll(PlugManager.recorder(it.did).availableDays()) }
+            }
+        }
+        ExportDatePickerDialog(
+            availableDays = days,
+            onDismiss = { showDatePicker = false },
+            onPick = { dayKey ->
+                showDatePicker = false
+                val plugNames = PlugManager.devices.value.associate {
+                    it.did to it.name.ifEmpty { it.model }
+                }
+                scope.launch {
+                    exporting.value = true
+                    try {
+                        val result = XlsxExporter.exportDay(
+                            context = context,
+                            dayKey = dayKey,
+                            scale = exportScale,
+                            plugDevices = plugNames,
+                        )
+                        Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+                    } finally {
+                        exporting.value = false
+                    }
+                }
             },
         )
     }
@@ -1404,39 +1448,7 @@ private fun appVersionCode(context: Context): Long = runCatching {
     context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
 }.getOrDefault(0L)
 
-/**
- * 导出入口：Android 10+ 走 MediaStore 无需权限；7~9 需要存储权限，
- * 由调用方先用 [storageLauncher] 申请，授权后再调本函数。
- */
-private fun startExport(
-    context: Context,
-    scale: DisplayScale,
-    exporting: MutableState<Boolean>,
-    scope: CoroutineScope,
-) {
-    if (exporting.value) return
-    if (PowerRecorder.size() == 0) {
-        Toast.makeText(context, "没有可导出的记录", Toast.LENGTH_SHORT).show()
-        return
-    }
-    scope.launch {
-        runExport(context, scale, exporting)
-    }
-}
-
-private suspend fun runExport(
-    context: Context,
-    scale: DisplayScale,
-    exporting: MutableState<Boolean>,
-) {
-    exporting.value = true
-    try {
-        val result = DataExporter.exportToDownloads(context, scale)
-        Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
-    } finally {
-        exporting.value = false
-    }
-}
+/** 导出：选好日期后由 [XlsxExporter] 写入下载文件夹。 */
 
 /** 本项目在 GitHub 上的位置：署名点击跳这里。 */
 private const val POWERVIEW_REPO_URL = "https://github.com/zy8270/powerView"
