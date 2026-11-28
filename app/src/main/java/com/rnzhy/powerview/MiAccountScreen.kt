@@ -572,7 +572,9 @@ private fun PlugDeviceRow(
             Spacer(Modifier.width(4.dp))
             Switch(
                 checked = live?.switchOn == true,
-                enabled = live?.switchOn != null,
+                // 开关命令不依赖实时读数（读不到状态也能下发指令），始终可点；
+                // 勾选态只反映最近一次已知的设备状态
+                enabled = true,
                 onCheckedChange = onSwitch,
                 colors = switchColorsMi(),
             )

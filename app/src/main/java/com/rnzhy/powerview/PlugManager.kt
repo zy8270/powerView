@@ -144,8 +144,17 @@ object PlugManager {
         }
     }
 
+    /** 取设备画像：内存没有时现场从 miot-spec.org 补拉（启动时网络不可用的自愈路径）。 */
+    private suspend fun profileOf(did: String): PlugProfile? {
+        _profiles.value[did]?.let { return it }
+        val device = _devices.value.firstOrNull { it.did == did } ?: return null
+        val profile = MiSpec.profileFor(device.urn) ?: return null
+        _profiles.value = _profiles.value + (did to profile)
+        return profile
+    }
+
     private suspend fun sampleOnce(device: MiDevice) {
-        val profile = _profiles.value[device.did] ?: return
+        val profile = profileOf(device.did) ?: return
         val useLan = device.token.isNotEmpty() && device.localIp.isNotEmpty() &&
             (lanFailures[device.did] ?: 0) < LAN_FAIL_LIMIT
 
@@ -240,9 +249,10 @@ object PlugManager {
         if (Prefs.settings.value.plugRecordEnabled) {
             recorder(device.did).add(
                 timestamp = now,
-                // 设备不支持的属性记 -1（曲线/列表按 NaN 处理，不画假 0 线）
-                voltageMv = if (reading.voltageV.isNaN()) -1 else (reading.voltageV * 1000).toInt(),
-                currentUa = if (reading.currentA.isNaN()) -1 else (reading.currentA * 1_000_000).toInt(),
+                // 设备不支持的属性记 Int.MIN_VALUE（电池电流本身可为负，不能用负数
+                // 哨兵，否则放电电流会被误判成"不支持"）
+                voltageMv = if (reading.voltageV.isNaN()) Int.MIN_VALUE else (reading.voltageV * 1000).toInt(),
+                currentUa = if (reading.currentA.isNaN()) Int.MIN_VALUE else (reading.currentA * 1_000_000).toInt(),
                 powerW = if (reading.powerW.isNaN()) 0f else reading.powerW,
                 switchOn = switchOn ?: (reading.powerW > 0.5f),
             )
@@ -258,7 +268,7 @@ object PlugManager {
 
     /** 开/关插座：优先局域网（毫秒级），失败走云端。 */
     suspend fun setSwitch(did: String, on: Boolean): Boolean {
-        val profile = _profiles.value[did] ?: return false
+        val profile = profileOf(did) ?: return false
         val device = _devices.value.firstOrNull { it.did == did } ?: return false
         val ok = if (device.token.isNotEmpty() && device.localIp.isNotEmpty()) {
             MiioLan.setProp(device.localIp, device.token, did, profile.switchSiid, profile.switchPiid, on) ||

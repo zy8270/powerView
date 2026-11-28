@@ -40,9 +40,10 @@ data class PowerSample(
     fun valueOf(metric: Metric, scale: DisplayScale): Float = when (metric) {
         Metric.POWER -> powerW(scale)
         Metric.LEVEL -> if (levelPercent < 0) Float.NaN else levelPercent.toFloat()
-        // 插座记录里 -1 表示设备不支持该属性（如 cuco v3 无电压/电流），按 NaN 跳过
-        Metric.VOLTAGE -> if (rawVoltageMv < 0) Float.NaN else voltageMv(scale) / 1000f
-        Metric.CURRENT -> if (currentUa < 0) Float.NaN else absCurrentUa(scale) / 1_000_000f
+        // 插座记录里 Int.MIN_VALUE 表示设备不支持该属性（如 cuco v3 无电压/电流），
+        // 按 NaN 跳过；电池电流本身可为负值（放电），不能按负数判
+        Metric.VOLTAGE -> if (rawVoltageMv == Int.MIN_VALUE) Float.NaN else voltageMv(scale) / 1000f
+        Metric.CURRENT -> if (currentUa == Int.MIN_VALUE) Float.NaN else absCurrentUa(scale) / 1_000_000f
         Metric.TEMPERATURE -> temperatureC
     }
 }

@@ -887,12 +887,12 @@ private fun SampleList(
                                     bold = true,
                                 )
                                 ListCell(
-                                    if (sample.rawVoltageMv < 0) "--"
+                                    if (sample.rawVoltageMv == Int.MIN_VALUE) "--"
                                     else String.format(Locale.US, "%.3f", sample.voltageMv(scale) / 1000f),
                                     62.dp,
                                     CodeColors.VoltageLine,
                                 )
-                                val currentText = if (sample.currentUa < 0) {
+                                val currentText = if (sample.currentUa == Int.MIN_VALUE) {
                                     "--"
                                 } else if (unitMa) {
                                     String.format(Locale.US, "%.1f", sample.absCurrentUa(scale) / 1000f)
