@@ -119,6 +119,7 @@ object Prefs {
     private const val KEY_DUAL_CELL = "dual_cell"
     private const val KEY_UNIT_MA = "current_unit_ma"
     private const val KEY_OVERLAY = "overlay_enabled"
+    private const val KEY_OVERLAY_DISABLED_AT = "overlay_disabled_at_ms"
     private const val KEY_OVERLAY_X = "overlay_x"
     private const val KEY_OVERLAY_Y = "overlay_y"
     private const val KEY_WINDOW = "chart_window_minutes"
@@ -153,7 +154,16 @@ object Prefs {
 
     fun setCurrentUnitMa(enabled: Boolean) = update { it.copy(currentUnitMa = enabled) }
 
-    fun setOverlayEnabled(enabled: Boolean) = update { it.copy(overlayEnabled = enabled) }
+    fun setOverlayEnabled(enabled: Boolean) {
+        // 记录关闭时刻：3 秒内重新开启视为「找回悬浮窗」，位置重置到上半屏中间
+        if (_settings.value.overlayEnabled && !enabled) {
+            prefs().edit { putLong(KEY_OVERLAY_DISABLED_AT, System.currentTimeMillis()) }
+        }
+        update { it.copy(overlayEnabled = enabled) }
+    }
+
+    /** 悬浮窗最近一次被手动关闭的时刻（毫秒）；从未关闭过返回 0。 */
+    fun overlayDisabledAtMs(): Long = prefs().getLong(KEY_OVERLAY_DISABLED_AT, 0L)
 
     fun setOverlayPosition(xFraction: Float, yFraction: Float) = update {
         it.copy(

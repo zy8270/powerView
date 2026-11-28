@@ -64,28 +64,12 @@ private val tightTextStyle = TextStyle(
     platformStyle = PlatformTextStyle(includeFontPadding = false),
 )
 
-/** 对显示范围做功率-时间积分得到的一对能量值（Wh）。 */
-data class ChartEnergy(val chargedWh: Double, val dischargedWh: Double)
-
 /**
- * 对 [samples]（当前显示的那段曲线）做功率-时间积分，按每条记录自身的
- * 充放电状态分到「已充入」/「已放电」两桶。
- *
- * 时间差直接取相邻样本的时间戳：降采样后的桶间距就是真实时间间隔，
- * 所以长窗口下积分依然成立。
+ * 一对能量值（Wh）。**必须由 [PowerRecorder.energyBetween] 直接对原始记录积分得到**，
+ * 不要拿降采样后的曲线样本算——长窗口下曲线每桶保留的是峰值功率，
+ * 拿它积分会把待机尖峰按整桶时长计入，能量虚高好几倍。
  */
-fun computeEnergy(samples: List<PowerSample>, scale: DisplayScale): ChartEnergy {
-    var charged = 0.0
-    var discharged = 0.0
-    for (i in 1 until samples.size) {
-        val dtSeconds = (samples[i].timestamp - samples[i - 1].timestamp) / 1000.0
-        if (dtSeconds <= 0.0) continue
-        val watts = samples[i].powerW(scale)
-        val wh = watts * dtSeconds / 3600.0
-        if (samples[i].charging) charged += wh else discharged += wh
-    }
-    return ChartEnergy(charged, discharged)
-}
+data class ChartEnergy(val chargedWh: Double, val dischargedWh: Double)
 
 /** 紧凑格式：1 位小数、数字与单位之间不加空格（充入0.1Wh 放电0.0mWh 才放得下）。 */
 fun formatEnergy(wh: Double): String =

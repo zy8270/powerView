@@ -13,6 +13,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -31,6 +32,10 @@ import kotlin.math.ceil
  * W 与数字同色，只有 +/- 随充放电变色（充电粉蓝、放电亮红）。
  *
  * 交互：拖动移动；点击回到 App；长按关闭悬浮窗。
+ *
+ * 找回通道：拖动下限是状态栏高度（钻进通知栏会被系统栏挡住摸不到）；
+ * 另外关闭后 3 秒内在设置里重新开启，位置直接重置到上半屏中间，
+ * 不沿用到摸不到的老位置。
  *
  * 贴边：拖到左右 1/8 屏宽内时贴边，且**严格贴齐**——贴右时窗口右缘与屏幕右缘
  * 重合（x = 屏宽 - 窗宽），贴左时 x = 0，不留任何 margin。
@@ -345,6 +350,24 @@ class PowerOverlay(private val context: Context) {
             context.resources.displayMetrics.heightPixels
         }
 
+    /**
+     * 状态栏高度（px）。悬浮窗顶部的拖动下限：低于它整块悬浮窗会被通知栏
+     * 挡在下面，摸不到也就永远拖不回来了。
+     */
+    private fun statusBarHeight(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val top = wm.currentWindowMetrics.windowInsets
+                .getInsets(WindowInsets.Type.statusBars()).top
+            if (top > 0) return top
+        }
+        val id = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        if (id > 0) {
+            val h = context.resources.getDimensionPixelSize(id)
+            if (h > 0) return h
+        }
+        return (24f * context.resources.displayMetrics.density).toInt()
+    }
+
     // ------------------------------------------------------------ 触摸：拖动 / 点击 / 长按
 
     @SuppressLint("ClickableViewAccessibility")
@@ -434,18 +457,20 @@ class PowerOverlay(private val context: Context) {
      * 拖动时的活动范围。
      *
      * 水平方向允许贴到 0 与「屏宽 - 窗宽」，即真正贴齐边缘；
-     * 垂直方向留一点余量，避免钻进状态栏或导航栏里拿不出来。
+     * 垂直方向顶部下限是**状态栏高度**——以前只留 12dp，悬浮窗能被拖到
+     * 通知栏底下被系统栏挡住，之后就再也拖不下来了。底部留一点余量。
      */
     private fun dragBounds(view: View, params: WindowManager.LayoutParams): Bounds {
         val density = context.resources.displayMetrics.density
         val viewW = view.width.takeIf { it > 0 } ?: params.width.coerceAtLeast(0)
         val viewH = view.height.takeIf { it > 0 } ?: params.height.coerceAtLeast(0)
-        val vMargin = (12f * density).toInt()
+        val topInset = statusBarHeight()
+        val bottomMargin = (12f * density).toInt()
         return Bounds(
             xMin = 0,
             xMax = (screenWidth() - viewW).coerceAtLeast(0),
-            yMin = vMargin,
-            yMax = (screenHeight() - viewH - vMargin).coerceAtLeast(vMargin),
+            yMin = topInset,
+            yMax = (screenHeight() - viewH - bottomMargin).coerceAtLeast(topInset),
         )
     }
 
@@ -497,7 +522,13 @@ class PowerOverlay(private val context: Context) {
         )
     }
 
-    /** 启动时按上次保存的比例还原；贴边的位置直接还原成严格贴边。 */
+    /**
+     * 挂载时定位：
+     * - **关闭后 3 秒内重新开启** → 位置重置到上半屏中间（水平居中、约 1/4 屏高，
+     *   即从底部数约 3/4 屏高的那条屏幕中线上）。这是悬浮窗找不回来时的自救通道，
+     *   不沿用到摸不到的老位置；
+     * - 否则按上次保存的比例还原；贴边的位置直接还原成严格贴边。
+     */
     private fun restorePosition() {
         val view = root ?: return
         val params = layoutParams ?: return
@@ -505,11 +536,21 @@ class PowerOverlay(private val context: Context) {
         val density = context.resources.displayMetrics.density
         val viewW = view.width.takeIf { it > 0 } ?: (140 * density).toInt()
         val viewH = view.height.takeIf { it > 0 } ?: (48 * density).toInt()
-        val vMargin = (12f * density).toInt()
+        val topInset = statusBarHeight()
+        val bottomMargin = (12f * density).toInt()
         val screenW = screenWidth()
         val screenH = screenHeight()
         val maxX = (screenW - viewW).coerceAtLeast(0)
-        val maxY = (screenH - viewH - vMargin).coerceAtLeast(vMargin)
+        val maxY = (screenH - viewH - bottomMargin).coerceAtLeast(topInset)
+
+        val disabledAt = Prefs.overlayDisabledAtMs()
+        if (disabledAt > 0 && System.currentTimeMillis() - disabledAt <= RESET_WINDOW_MS) {
+            edgeLock = Edge.NONE
+            params.x = ((screenW - viewW) / 2).coerceIn(0, maxX)
+            params.y = (screenH / 4).coerceIn(topInset, maxY)
+            runCatching { wm.updateViewLayout(view, params) }
+            return
+        }
 
         val fraction = settings.overlayXFraction
         params.x = when {
@@ -526,15 +567,18 @@ class PowerOverlay(private val context: Context) {
                 (maxX * fraction).toInt().coerceIn(0, maxX)
             }
         }
-        params.y = (vMargin + (maxY - vMargin) * settings.overlayYFraction)
+        params.y = (topInset + (maxY - topInset) * settings.overlayYFraction)
             .toInt()
-            .coerceIn(vMargin, maxY)
+            .coerceIn(topInset, maxY)
         runCatching { wm.updateViewLayout(view, params) }
     }
 
     private companion object {
         const val LONG_PRESS_MS = 500L
         const val TOUCH_SLOP = 12f
+
+        /** 关闭后在这个时间内重新开启，位置重置到上半屏中间（找回通道）。 */
+        const val RESET_WINDOW_MS = 3_000L
 
         val OVERLAY_BG = Color.argb(0x8C, 0x3A, 0x3F, 0x45)      // 灰色半透明
         val OVERLAY_STROKE = Color.argb(0x33, 0xFF, 0xFF, 0xFF)

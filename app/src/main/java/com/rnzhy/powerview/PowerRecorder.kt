@@ -310,48 +310,14 @@ object PowerRecorder {
      */
     @Synchronized
     fun queryRange(fromMs: Long, toMs: Long, maxPoints: Int = 360): List<PowerSample> {
-        if (ring.count == 0) return emptyList()
-        val total = ring.count
-        val dataStart = ring.timeAt(0)
-        val dataEnd = ring.timeAt(total - 1)
-        val startTs = maxOf(fromMs, dataStart)
-        val endTs = minOf(toMs, dataEnd + 1)
-        if (endTs <= startTs) return emptyList()
-
-        // 二分找区间起点
-        var lo = 0
-        var hi = total - 1
-        var firstIndex = total
-        while (lo <= hi) {
-            val mid = (lo + hi) ushr 1
-            if (ring.timeAt(mid) >= startTs) {
-                firstIndex = mid
-                hi = mid - 1
-            } else {
-                lo = mid + 1
-            }
-        }
-        if (firstIndex >= total) return emptyList()
-
-        // 二分找区间终点（不含）
-        lo = firstIndex
-        hi = total
-        var endIndex = total
-        while (lo < hi) {
-            val mid = (lo + hi) ushr 1
-            if (ring.timeAt(mid) >= endTs) {
-                endIndex = mid
-                hi = mid
-            } else {
-                lo = mid + 1
-            }
-        }
-        if (endIndex <= firstIndex) return emptyList()
+        val range = rangeBounds(fromMs, toMs) ?: return emptyList()
+        val firstIndex = range.firstIndex
+        val endIndex = range.endIndex
 
         val count = endIndex - firstIndex
         if (count <= maxPoints) return ring.copyRange(firstIndex, endIndex, 1)
 
-        val bucketMs = ((endTs - startTs).toDouble() / maxPoints).toLong().coerceAtLeast(1)
+        val bucketMs = ((range.endTs - range.startTs).toDouble() / maxPoints).toLong().coerceAtLeast(1)
         val out = ArrayList<PowerSample>(maxPoints + 1)
         var bucketStart = ring.timeAt(firstIndex)
         var bucketPeakW = -1f
@@ -408,6 +374,75 @@ object PowerRecorder {
         }
         emit(bucketStart)
         return out
+    }
+
+    /**
+     * 对 [fromMs, toMs) 内的**原始记录**做功率-时间积分，按每条记录自身的充放电
+     * 状态分到充/放两桶。返回未乘显示系数的原始 Wh，展示时再乘 [DisplayScale.powerFactor]。
+     *
+     * 不能拿降采样后的曲线样本积分：长窗口下每个桶保留的是**峰值**功率（尖峰要可见），
+     * 待机时 CURRENT_NOW 波动很大，峰值×整桶时长会把能量高估好几倍
+     * （实测一次 26% 的放电被记成 15Wh，实际只有 5Wh 左右）。
+     * 能量统计一律直接扫原始记录，窗口与曲线一致，拖到历史时段数字照样跟着变。
+     */
+    @Synchronized
+    fun energyBetween(fromMs: Long, toMs: Long): ChartEnergy {
+        val range = rangeBounds(fromMs, toMs) ?: return ChartEnergy(0.0, 0.0)
+        var charged = 0.0
+        var discharged = 0.0
+        for (i in range.firstIndex + 1 until range.endIndex) {
+            val dtMs = ring.timeAt(i) - ring.timeAt(i - 1)
+            if (dtMs <= 0) continue
+            val p = ring.physical(i)
+            val wh = ring.w[p].toDouble() * dtMs / 3_600_000.0
+            if (ring.chg[p]) charged += wh else discharged += wh
+        }
+        return ChartEnergy(charged, discharged)
+    }
+
+    /** 夹到数据范围内的区间索引。 */
+    private class Range(val firstIndex: Int, val endIndex: Int, val startTs: Long, val endTs: Long)
+
+    /** 把 [fromMs, toMs) 夹到数据范围内，二分出环形缓冲里的索引区间；区间为空返回 null。 */
+    private fun rangeBounds(fromMs: Long, toMs: Long): Range? {
+        if (ring.count == 0) return null
+        val total = ring.count
+        val dataStart = ring.timeAt(0)
+        val dataEnd = ring.timeAt(total - 1)
+        val startTs = maxOf(fromMs, dataStart)
+        val endTs = minOf(toMs, dataEnd + 1)
+        if (endTs <= startTs) return null
+
+        // 二分找区间起点
+        var lo = 0
+        var hi = total - 1
+        var firstIndex = total
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (ring.timeAt(mid) >= startTs) {
+                firstIndex = mid
+                hi = mid - 1
+            } else {
+                lo = mid + 1
+            }
+        }
+        if (firstIndex >= total) return null
+
+        // 二分找区间终点（不含）
+        lo = firstIndex
+        hi = total
+        var endIndex = total
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (ring.timeAt(mid) >= endTs) {
+                endIndex = mid
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        if (endIndex <= firstIndex) return null
+        return Range(firstIndex, endIndex, startTs, endTs)
     }
 
     /** 列表视图：按时间倒序取最近 [limit] 条原始记录。 */

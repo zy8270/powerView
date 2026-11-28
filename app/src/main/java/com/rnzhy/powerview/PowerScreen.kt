@@ -77,11 +77,12 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** 曲线数据快照。 */
+/** 曲线数据快照。rawEnergy 是与 [samples] 同一窗口的原始记录积分（未乘显示系数）。 */
 private data class ChartData(
     val samples: List<PowerSample>,
     val spanMinutes: Long,
     val totalCount: Int,
+    val rawEnergy: ChartEnergy,
 )
 
 /** 列表分页大小：首屏一批，之后每滑到底部追加一批。 */
@@ -125,7 +126,7 @@ fun PowerScreen(
     }
 
     val chartData by produceState(
-        initialValue = ChartData(emptyList(), 0, 0),
+        initialValue = ChartData(emptyList(), 0, 0, ChartEnergy(0.0, 0.0)),
         settings.window,
         panOffsetMs,
         recorderVersion,
@@ -135,13 +136,16 @@ fun PowerScreen(
         val end = now - panOffsetMs
         val start = end - windowMs
         val span = PowerRecorder.span()
-        val samples = if (panOffsetMs == 0L) {
+        val live = panOffsetMs == 0L
+        val samples = if (live) {
             PowerRecorder.query(start, maxPoints = 300)
         } else {
             PowerRecorder.queryRange(start, end, maxPoints = 300)
         }
+        // 能量与曲线同一窗口，但直接对原始记录积分（曲线降采样保留峰值，不能拿来积分）
+        val rawEnergy = PowerRecorder.energyBetween(start, if (live) end + 1 else end)
         val spanMinutes = if (span == null) 0 else (span.last - span.first) / 60_000L
-        value = ChartData(samples, spanMinutes, PowerRecorder.size())
+        value = ChartData(samples, spanMinutes, PowerRecorder.size(), rawEnergy)
     }
 
     val maxPanMs = remember(chartData.spanMinutes, settings.window) {
@@ -369,8 +373,14 @@ private fun ChartCard(
         shape = RoundedCornerShape(10.dp),
     ) {
         Column(Modifier.padding(14.dp)) {
-            // 能量积分：只对当前显示的曲线范围做计算，拖到历史时段数字会跟着变
-            val energy = remember(data.samples, scale) { computeEnergy(data.samples, scale) }
+            // 能量积分：对当前显示窗口的原始记录算好（rawEnergy），这里只乘显示系数；
+            // 拖到历史时段数字会跟着变
+            val energy = remember(data.rawEnergy, scale) {
+                ChartEnergy(
+                    chargedWh = data.rawEnergy.chargedWh * scale.powerFactor,
+                    dischargedWh = data.rawEnergy.dischargedWh * scale.powerFactor,
+                )
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = "最近 ${settings.window.label}",
