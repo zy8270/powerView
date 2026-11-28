@@ -279,23 +279,30 @@ fun PowerScreen(
 
                     when (settings.viewMode) {
                         ViewMode.CHART -> {
-                            // 电池源用设置里的完整指标集；只有插座源才按设备能力裁剪
-                            // （不然电池的电量和温度曲线会被误过滤掉）
+                            // 可勾选按钮 = 数据源**支持**的指标全集（与开关状态无关，
+                            // 否则关掉一条曲线按钮就直接消失了）；实际画哪些线 =
+                            // 用户勾选 ∩ 设备支持。电池源支持全集即 Togglable。
+                            val profile = plugProfiles[activePlug?.did ?: ""]
+                            val supported = if (activePlug == null) {
+                                Metric.Togglable.toSet()
+                            } else {
+                                buildSet {
+                                    if ((profile?.voltagePiid ?: 0) > 0) add(Metric.VOLTAGE)
+                                    if ((profile?.electricCurrentPiid ?: 0) > 0) add(Metric.CURRENT)
+                                    if ((profile?.temperaturePiid ?: 0) > 0) add(Metric.TEMPERATURE)
+                                }
+                            }
                             val chartMetrics = if (activePlug == null) {
                                 settings.metrics
                             } else {
-                                visibleMetrics(settings, plugProfiles[activePlug.did])
+                                settings.metrics intersect supported
                             }
                             ChartCard(
                                 data = chartData,
                                 settings = settings,
                                 scale = if (activePlug == null) scale else DisplayScale.Identity,
                                 metrics = chartMetrics,
-                                metricCandidates = if (activePlug == null) {
-                                    Metric.Togglable
-                                } else {
-                                    Metric.Togglable.filter { it in chartMetrics }
-                                },
+                                metricCandidates = Metric.Togglable.filter { it in supported },
                                 energyLabels = if (activePlug == null) "充入" to "放电" else "用电" to "待机",
                                 panOffsetMs = panOffsetMs,
                                 onPan = { delta ->
@@ -549,19 +556,6 @@ private fun PlugHeadline(
             Text(text = stateText, color = labelColor, fontSize = 11.sp)
         }
     }
-}
-
-/** 曲线可见指标：电池用设置全集；插座按设备能力裁剪（电量不适用，无电压/电流属性的型号如 cuco v3 不显示）。 */
-private fun visibleMetrics(
-    settings: AppSettings,
-    profile: PlugProfile?,
-): Set<Metric> {
-    val available = buildSet {
-        if (profile == null || profile.voltagePiid > 0) add(Metric.VOLTAGE)
-        if (profile == null || profile.electricCurrentPiid > 0) add(Metric.CURRENT)
-        if (profile != null && profile.temperaturePiid > 0) add(Metric.TEMPERATURE)
-    }
-    return settings.metrics intersect available
 }
 
 @Composable
