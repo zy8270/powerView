@@ -88,6 +88,13 @@ private data class ChartData(
 /** 列表分页大小：首屏一批，之后每滑到底部追加一批。 */
 private const val LIST_BATCH = 200
 
+/**
+ * 无限滚动一次触发至少要新增的**展示**行数。
+ * 大间隔（如 1 分钟）下一批 200 条原始记录只能抽样出几行，按原始行数判断
+ * 够不够滚会失真，所以以展示行为准，不够就继续取原始记录。
+ */
+private const val LIST_DISPLAY_BATCH = 50
+
 /** 列表展示间隔候选：1 秒（每条都展示）/ 5 秒 / 10 秒 / 30 秒 / 1 分钟。 */
 private val ListIntervals = listOf(
     "1秒" to 1_000L,
@@ -477,8 +484,26 @@ private fun WindowSelector(
 }
 
 /**
+ * 按间隔抽样：时间段对齐到墙钟（timestamp / interval），每个时间段只留
+ * 最新的一条（rows 时间倒序，所以是每桶第一条）。1 秒及以下不抽样。
+ */
+private fun sampleByInterval(rows: List<PowerSample>, intervalMs: Long): List<PowerSample> {
+    if (intervalMs <= 1_000L) return rows
+    val out = ArrayList<PowerSample>(rows.size)
+    var lastBucket = Long.MIN_VALUE
+    for (s in rows) {
+        val bucket = s.timestamp / intervalMs
+        if (bucket != lastBucket) {
+            out.add(s)
+            lastBucket = bucket
+        }
+    }
+    return out
+}
+
+/**
  * 列表视图：横向可滚动容纳全部字段，纵向**无限滚动**——
- * 最新一页先加载，滑到底部自动追加更早的一批，直到 24 小时内的记录取完；
+ * 最新一页先加载，展示行滑到底部自动追加更早的原始记录，直到 24 小时内的记录取完；
  * 新样本到达时插到顶部，已加载的历史不会被挤掉。
  *
  * 列表下方一排按钮按时间间隔抽样展示：1 秒 = 每条都展示，
@@ -525,41 +550,45 @@ private fun SampleList(
         }
     }
 
-    // 无限滚动：可见项接近已加载列表的末尾（即更早的方向）就再取一批
-    LaunchedEffect(listState) {
+    // 按间隔抽样展示（时间段对齐到墙钟，每个时间段只留最新的一条）。
+    // epoch 对齐保证翻页加载与抽样互不干扰。
+    val display = remember(rows, intervalMs) { sampleByInterval(rows, intervalMs) }
+    val displaySize by rememberUpdatedState(display.size)
+
+    // 无限滚动：可见项接近展示列表的末尾（即更早的方向）就再取原始记录。
+    // 阈值必须按**展示行数**算，不能用原始行数——大间隔下展示行远少于原始行
+    // （1 分钟间隔时 200 条原始记录只出 3~4 行），按原始行比的话 lastVisible
+    // 永远够不到阈值，列表就卡死在第一批。intervalMs 参与触发判断，所以
+    // 加进 key：切换间隔时重启收集器，避免闭包捕获旧值。
+    LaunchedEffect(listState, intervalMs) {
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
             .collect { lastVisible ->
-                val loaded = currentRows.size
-                if (loaded == 0 || reachedOldest || loading.value) return@collect
-                if (lastVisible < loaded - 30) return@collect
+                if (currentRows.isEmpty() || reachedOldest || loading.value) return@collect
+                if (lastVisible < displaySize - 5) return@collect
                 loading.value = true
-                val older = PowerRecorder.recentBefore(currentRows.last().timestamp, LIST_BATCH)
-                if (older.isEmpty()) {
-                    reachedOldest = true
-                } else {
-                    rows = currentRows + older
+                // 大间隔下一批原始记录只能换来几行展示行，所以循环取到展示行
+                // 净增 LIST_DISPLAY_BATCH（或取完最早记录）为止，保证这次触发
+                // 后列表足够长、能连续下滑。新记录严格更旧，桶计数可以增量算：
+                // 与已加载最旧一条同桶的不算新行（该桶已有展示行）。
+                var added = 0
+                var lastBucket = currentRows.last().timestamp / intervalMs
+                while (!reachedOldest && added < LIST_DISPLAY_BATCH) {
+                    val older = PowerRecorder.recentBefore(currentRows.last().timestamp, LIST_BATCH)
+                    if (older.isEmpty()) {
+                        reachedOldest = true
+                    } else {
+                        rows = currentRows + older
+                        for (s in older) {
+                            val bucket = s.timestamp / intervalMs
+                            if (bucket != lastBucket) {
+                                added++
+                                lastBucket = bucket
+                            }
+                        }
+                    }
                 }
                 loading.value = false
             }
-    }
-
-    // 按间隔抽样：时间段对齐到墙钟（timestamp / interval），每个时间段只留
-    // 最新的一条。epoch 对齐保证翻页加载与抽样互不干扰。
-    val display = remember(rows, intervalMs) {
-        if (intervalMs <= 1_000L) {
-            rows
-        } else {
-            val out = ArrayList<PowerSample>(rows.size)
-            var lastBucket = Long.MIN_VALUE
-            for (s in rows) {
-                val bucket = s.timestamp / intervalMs
-                if (bucket != lastBucket) {
-                    out.add(s)
-                    lastBucket = bucket
-                }
-            }
-            out
-        }
     }
 
     Card(

@@ -41,15 +41,19 @@ import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.random.Random
 
 /** 伪息屏漂移周期。 */
-private const val DRIFT_INTERVAL_MS = 30_000L
+private const val DRIFT_INTERVAL_MS = 45_000L
+
+/** 漂移幅度：相对屏高的最大偏移（±15%，随机取值）。 */
+private const val DRIFT_RANGE_FRACTION = 0.15f
 
 /**
  * 全屏伪息屏（AOD）显示。
  *
  * 纯黑背景 + 居中功率 + 时间与电池电量，隐藏所有其它 UI。
- * 为防止 OLED 烧屏，功率文字每 30 秒在屏幕**中间 2/3** 区域内上下漂移。
+ * 为防止 OLED 烧屏，内容每 45 秒在 ±15% 屏高范围内**随机**上下跳变一次。
  * 点击任意位置退出。
  */
 @Composable
@@ -61,19 +65,16 @@ fun AodScreen(
 ) {
     val display = info?.let { String.format(Locale.US, "%.2f", it.powerW) } ?: "--.--"
 
-    // 漂移档位：-1 / 0 / 1，映射到中间 2/3 区域的上 / 中 / 下
-    var driftStep by remember { mutableFloatStateOf(0f) }
+    // 漂移偏移（相对屏高比例）：0 = 居中，±DRIFT_RANGE_FRACTION 为上下极限
+    var driftDy by remember { mutableFloatStateOf(0f) }
     var timeText by remember { mutableStateOf(currentTimeText()) }
 
     LaunchedEffect(Unit) {
         while (true) {
             delay(DRIFT_INTERVAL_MS)
-            // 三段循环：中 → 上 → 下 → 中，保证三个位置都用到，不会长期停在同一处
-            driftStep = when {
-                driftStep >= 0.5f -> -1f
-                driftStep <= -0.5f -> 0f
-                else -> 1f
-            }
+            // 随机跳变（参考 timerstopwatch 伪熄屏）：位置不规律，烧屏痕迹更难形成。
+            // 直接跳变不用动画——慢动画会让像素扫过中间区域，拖出残影带。
+            driftDy = Random.nextFloat() * (DRIFT_RANGE_FRACTION * 2) - DRIFT_RANGE_FRACTION
         }
     }
 
@@ -95,14 +96,11 @@ fun AodScreen(
                 onClick = onExit,
             ),
     ) {
-        // 中间 2/3 区域：上下各留 1/6 余量，所以偏移幅度取 1/3 屏高
-        val driftRange: Dp = maxHeight / 3f
-
         Column(
             modifier = Modifier
                 .align(Alignment.Center)
                 .padding(horizontal = 24.dp)
-                .offsetY(driftRange * driftStep),
+                .offsetY(maxHeight * driftDy),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Row(verticalAlignment = Alignment.Bottom) {
