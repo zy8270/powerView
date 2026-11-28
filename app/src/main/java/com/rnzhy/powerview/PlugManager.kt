@@ -190,7 +190,12 @@ object PlugManager {
         val rawVoltage = raw(profile.voltageSiid, profile.voltagePiid)
         val rawCurrent = raw(profile.electricCurrentSiid, profile.electricCurrentPiid)
         val rawTemp = raw(profile.temperatureSiid, profile.temperaturePiid)
-        val switchOn = (values[profile.switchSiid to profile.switchPiid] as? Boolean)
+        // 开关是 bool 属性，但不少固件/云通道返回 0/1 整数，两种都要认
+        val switchOn = when (val v = values[profile.switchSiid to profile.switchPiid]) {
+            is Boolean -> v
+            is Number -> v.toInt() != 0
+            else -> null
+        }
 
         val scale = resolveScale(device.did, rawVoltage, rawCurrent, rawPower, profile)
         val reading = scale.apply(

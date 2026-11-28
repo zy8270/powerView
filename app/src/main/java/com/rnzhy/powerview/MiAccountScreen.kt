@@ -675,7 +675,8 @@ private fun MiOAuthWebView(
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
-            WebView(ctx).apply {
+            val main = WebView(ctx)
+            main.apply {
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
@@ -692,7 +693,33 @@ private fun MiOAuthWebView(
                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                 setBackgroundColor(Color.WHITE)
 
-                webChromeClient = WebChromeClient()
+                // 登录页（扫码登录等）会 window.open 弹新窗口：WebView 默认不支持
+                // 多窗口，页面会卡死/黑屏。必须打开支持，并把弹窗 URL 塞回主 WebView。
+                settings.setSupportMultipleWindows(true)
+                webChromeClient = object : WebChromeClient() {
+                    override fun onCreateWindow(
+                        view: WebView?,
+                        isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: android.os.Message?,
+                    ): Boolean {
+                        if (resultMsg == null) return false
+                        val popup = WebView(view?.context ?: ctx)
+                        popup.webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                v: WebView?,
+                                request: WebResourceRequest?,
+                            ): Boolean {
+                                val target = request?.url?.toString() ?: return false
+                                main.loadUrl(target)   // 弹窗内容回到主 WebView 打开
+                                return true
+                            }
+                        }
+                        (resultMsg.obj as? WebView.WebViewTransport)?.webView = popup
+                        resultMsg.sendToTarget()
+                        return true
+                    }
+                }
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
