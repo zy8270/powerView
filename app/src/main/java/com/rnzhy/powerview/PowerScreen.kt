@@ -231,6 +231,7 @@ fun PowerScreen(
                     if (activePlug == null) {
                         PowerHeadline(
                             info = liveInfo,
+                            recordedText = "已记录${formatSpan(chartData.spanMinutes)}",
                             onClick = onEnterAod,
                         )
                     } else {
@@ -238,6 +239,7 @@ fun PowerScreen(
                             device = activePlug,
                             live = plugLive,
                             fallbackSample = chartData.samples.lastOrNull(),
+                            onClick = onEnterAod,
                         )
                     }
 
@@ -264,15 +266,6 @@ fun PowerScreen(
                                 maxLines = 1,
                             )
                         }
-                        Spacer(Modifier.width(7.dp))
-                        // 记录总时长（不看曲线窗口，就是落盘数据跨了多久）
-                        Text(
-                            text = "已记录${formatSpan(chartData.spanMinutes)}",
-                            color = CodeColors.TextDim,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                        )
                         Spacer(Modifier.weight(1f))
                         SegmentedToggle(
                             options = listOf("曲线", "列表"),
@@ -378,6 +371,7 @@ private fun StatusBar(running: Boolean) {
 @Composable
 private fun PowerHeadline(
     info: PowerInfo?,
+    recordedText: String,
     onClick: () -> Unit,
 ) {
     val display = info?.let { String.format(Locale.US, "%.2f", it.powerW) } ?: "--.--"
@@ -395,12 +389,9 @@ private fun PowerHeadline(
                 interactionSource = remember { MutableInteractionSource() },
                 onClick = onClick,
             )
-            // 只留顶部间距；84sp 数字行盒的 descent 本身就很高，
-            // 底部再留白会和「充电功率记录」之间出现一段没意义的空隙
             .padding(top = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text(text = label, color = labelColor, fontSize = 12.sp)
         Row(verticalAlignment = Alignment.Bottom) {
             // 用系统默认字体：等宽字体的小数点左右留白过宽，可读性差
             Text(
@@ -418,6 +409,20 @@ private fun PowerHeadline(
                 // 才能让 W 的基线继续贴着数字的基线（11dp 是 64sp 时的值）
                 modifier = Modifier.padding(bottom = 14.dp, start = 3.dp),
             )
+        }
+        // 状态文字移到功率下方；右侧紧跟记录时长
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(text = label, color = labelColor, fontSize = 12.sp, maxLines = 1)
+            if (recordedText.isNotEmpty()) {
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = recordedText,
+                    color = CodeColors.TextDim,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -514,12 +519,13 @@ private fun SourceDropdown(
     }
 }
 
-/** 插座数据源的大数字标题：实时功率 + 开关状态 + 采集通道。 */
+/** 插座数据源的大数字标题：实时功率 + 开关状态 + 采集通道；点击进入全屏。 */
 @Composable
 private fun PlugHeadline(
     device: MiDevice,
     live: PlugLive?,
     fallbackSample: PowerSample?,
+    onClick: () -> Unit,
 ) {
     // 采样还没回来时用最近一条落盘记录兜底显示
     val powerText = live?.reading?.let {
@@ -548,6 +554,11 @@ private fun PlugHeadline(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = onClick,
+            )
             .padding(top = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {

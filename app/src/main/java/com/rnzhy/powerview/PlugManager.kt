@@ -271,6 +271,7 @@ object PlugManager {
                 currentUa = if (reading.currentA.isNaN()) Int.MIN_VALUE else (reading.currentA * 1_000_000).toInt(),
                 powerW = if (reading.powerW.isNaN()) 0f else reading.powerW,
                 switchOn = switchOn ?: (reading.powerW > 0.5f),
+                temperatureC = temperature,
             )
             _version.value = _version.value + 1
         }

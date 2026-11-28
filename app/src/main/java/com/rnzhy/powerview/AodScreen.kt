@@ -62,8 +62,15 @@ fun AodScreen(
     levelPercent: Int,
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
+    /** 数据源为插座时的功率覆盖值（插座只有输出语义，符号恒为 +）。 */
+    powerOverride: Double? = null,
+    chargingOverride: Boolean? = null,
+    /** 插座数据源下不显示手机电量（那是本机电池的信息）。 */
+    hideBattery: Boolean = false,
 ) {
-    val display = info?.let { String.format(Locale.US, "%.2f", it.powerW) } ?: "--.--"
+    val powerValue = powerOverride ?: info?.powerW
+    val display = powerValue?.let { String.format(Locale.US, "%.2f", it) } ?: "--.--"
+    val charging = chargingOverride ?: (info?.isCharging == true)
 
     // 漂移偏移（相对屏高比例）：0 = 居中，±DRIFT_RANGE_FRACTION 为上下极限
     var driftDy by remember { mutableFloatStateOf(0f) }
@@ -118,8 +125,8 @@ fun AodScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
-                        text = if (info?.isCharging == true) "+" else "-",
-                        color = if (info?.isCharging == true) {
+                        text = if (charging) "+" else "-",
+                        color = if (charging) {
                             CodeColors.PowerLine
                         } else {
                             CodeColors.PowerLineDischargeBright
@@ -146,19 +153,22 @@ fun AodScreen(
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                 )
-                Spacer(Modifier.width(10.dp))
-                BatteryGlyph(
-                    levelPercent = levelPercent,
-                    charging = info?.isCharging == true,
-                )
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = "$levelPercent%",
-                    color = Color(0xFF9A9A9A),
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                )
+                // 插座数据源下不显示手机电量（与本机电池无关）
+                if (!hideBattery) {
+                    Spacer(Modifier.width(10.dp))
+                    BatteryGlyph(
+                        levelPercent = levelPercent,
+                        charging = charging,
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "$levelPercent%",
+                        color = Color(0xFF9A9A9A),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }

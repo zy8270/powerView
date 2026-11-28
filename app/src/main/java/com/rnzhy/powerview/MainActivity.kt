@@ -93,6 +93,18 @@ class MainActivity : ComponentActivity() {
                 androidx.activity.compose.BackHandler(enabled = accountOpen) { accountOpen = false }
 
                 val liveInfo by PowerState.info.collectAsState()
+                // 伪息屏的数值跟随当前数据源：选了插座就显示插座功率
+                val aodSettings by Prefs.settings.collectAsState()
+                val aodPlugLive by PlugManager.live.collectAsState()
+                val aodPlug = aodPlugLive[aodSettings.miActiveDid]
+                val aodPower: Double = aodPlug?.reading?.powerW?.takeUnless { it.isNaN() }?.toDouble()
+                    ?: liveInfo?.powerW
+                    ?: 0.0
+                val aodCharging = if (aodSettings.miActiveDid.isNotEmpty()) {
+                    aodPlug?.switchOn != false
+                } else {
+                    liveInfo?.isCharging == true
+                }
 
                 Box(
                     Modifier
@@ -113,6 +125,9 @@ class MainActivity : ComponentActivity() {
                             info = liveInfo,
                             levelPercent = liveInfo?.levelPercent ?: 0,
                             onExit = { aodMode = false },
+                            powerOverride = aodPower,
+                            chargingOverride = aodCharging,
+                            hideBattery = aodSettings.miActiveDid.isNotEmpty(),
                         )
                     }
 

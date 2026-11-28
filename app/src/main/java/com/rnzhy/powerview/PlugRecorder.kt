@@ -32,6 +32,7 @@ class PlugRecorder(private val did: String) {
         val mv = IntArray(capacity)
         val ua = IntArray(capacity)
         val w = FloatArray(capacity)
+        val temp = FloatArray(capacity)
         val on = BooleanArray(capacity)
         var count = 0
         var head = 0
@@ -41,6 +42,7 @@ class PlugRecorder(private val did: String) {
             mv[head] = sample.rawVoltageMv
             ua[head] = sample.currentUa
             w[head] = sample.rawPowerW
+            temp[head] = sample.temperatureC
             on[head] = sample.charging
             head = (head + 1) % ts.size
             if (count < ts.size) count++
@@ -60,7 +62,11 @@ class PlugRecorder(private val did: String) {
 
         fun sampleAt(index: Int): PowerSample {
             val p = physical(index)
-            return PowerSample(ts[p], mv[p], ua[p], w[p], charging = on[p])
+            return PowerSample(
+                ts[p], mv[p], ua[p], w[p],
+                temperatureC = temp[p],
+                charging = on[p],
+            )
         }
 
         fun copyRange(fromIndex: Int, toIndexExclusive: Int, step: Int): List<PowerSample> {
@@ -114,13 +120,13 @@ class PlugRecorder(private val did: String) {
                     val mv = rf.readInt()
                     val ua = rf.readInt()
                     val w = rf.readFloat()
-                    rf.readFloat()  // 温度：插座记录不存，跳过保持 32 字节布局一致
-                    rf.readInt()    // 电量：同上
+                    val temp = rf.readFloat()
+                    rf.readInt()    // 电量：插座不适用，保持 32 字节布局与电池记录一致
                     val on = rf.readInt() != 0
                     if (ts <= 0) continue
                     val effective = if (ts <= last) last + 1 else ts
                     last = effective
-                    ring.add(PowerSample(effective, mv, ua, w, charging = on))
+                    ring.add(PowerSample(effective, mv, ua, w, temperatureC = temp, charging = on))
                 }
                 lastTimestamp = last
                 dropBefore(System.currentTimeMillis() - RETENTION_MS)
@@ -131,7 +137,14 @@ class PlugRecorder(private val did: String) {
 
     /** 写入一条插座采样。电压 mV / 电流 µA / 功率 W 均为已换算好的物理量。 */
     @Synchronized
-    fun add(timestamp: Long, voltageMv: Int, currentUa: Int, powerW: Float, switchOn: Boolean) {
+    fun add(
+        timestamp: Long,
+        voltageMv: Int,
+        currentUa: Int,
+        powerW: Float,
+        switchOn: Boolean,
+        temperatureC: Float = Float.NaN,
+    ) {
         val now = System.currentTimeMillis()
         // 时钟回拨保护：保持单调，否则曲线会往回画
         val ts = if (timestamp <= lastTimestamp) lastTimestamp + 1 else timestamp
@@ -141,6 +154,7 @@ class PlugRecorder(private val did: String) {
             rawVoltageMv = voltageMv,
             currentUa = currentUa,
             rawPowerW = powerW,
+            temperatureC = temperatureC,
             charging = switchOn,
         )
         ring.add(sample)
@@ -155,7 +169,7 @@ class PlugRecorder(private val did: String) {
                 out.writeInt(sample.rawVoltageMv)
                 out.writeInt(sample.currentUa)
                 out.writeFloat(sample.rawPowerW)
-                out.writeFloat(Float.NaN)
+                out.writeFloat(sample.temperatureC)
                 out.writeInt(-1)
                 out.writeInt(if (sample.charging) 1 else 0)
             }
@@ -189,7 +203,7 @@ class PlugRecorder(private val did: String) {
                     w.writeInt(ring.mv[p])
                     w.writeInt(ring.ua[p])
                     w.writeFloat(ring.w[p])
-                    w.writeFloat(Float.NaN)
+                    w.writeFloat(ring.temp[p])
                     w.writeInt(-1)
                     w.writeInt(if (ring.on[p]) 1 else 0)
                 }
@@ -251,6 +265,8 @@ class PlugRecorder(private val did: String) {
         var bucketPeakW = -1f
         var sumMv = 0L
         var sumUa = 0L
+        var sumTemp = 0.0
+        var tempCount = 0
         var lastOn = false
         var n = 0
 
@@ -263,12 +279,15 @@ class PlugRecorder(private val did: String) {
                     currentUa = (sumUa / n).toInt(),
                     // 峰值单独保留，长窗口也看得见尖峰
                     rawPowerW = bucketPeakW.coerceAtLeast(0f),
+                    temperatureC = if (tempCount > 0) (sumTemp / tempCount).toFloat() else Float.NaN,
                     charging = lastOn,
                 )
             )
             n = 0
             sumMv = 0
             sumUa = 0
+            sumTemp = 0.0
+            tempCount = 0
             lastOn = false
             bucketPeakW = -1f
         }
@@ -283,6 +302,11 @@ class PlugRecorder(private val did: String) {
             if (ring.w[p] > bucketPeakW) bucketPeakW = ring.w[p]
             sumMv += ring.mv[p]
             sumUa += ring.ua[p]
+            val temp = ring.temp[p]
+            if (!temp.isNaN()) {
+                sumTemp += temp
+                tempCount++
+            }
             lastOn = ring.on[p]
             n++
         }
