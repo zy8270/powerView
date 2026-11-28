@@ -141,8 +141,10 @@ fun PowerChart(
     val axisMax = axisRange.second
     val ticks = remember(axisMin, axisMax) { axisTicks(axisMin, axisMax) }
 
-    val timeFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    // 时间轴/气泡都用实际时刻（带秒），短格式"HH:mm"容易被误读成累计时长
     val timeFormatSec = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+    val timeFormatDay = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
+    val dayKeyFormat = remember { SimpleDateFormat("yyyyMMdd", Locale.getDefault()) }
 
     Column(modifier) {
         Row {
@@ -383,13 +385,15 @@ fun PowerChart(
         }
 
         Spacer(Modifier.height(5.dp))
-        // X 轴：起止时间
+        // X 轴：起止时间（实际时刻 hh:mm:ss；跨天时两端补日期，避免起点被误读成累计时长）
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             val first = samples.firstOrNull()?.timestamp
             val last = samples.lastOrNull()?.timestamp
-            val fmt = if (windowMs <= 10 * 60_000L) timeFormatSec else timeFormat
+            val crossDay = first != null && last != null &&
+                dayKeyFormat.format(Date(first)) != dayKeyFormat.format(Date(last))
+            val fmt = if (crossDay) timeFormatDay else timeFormatSec
             Text(
-                text = first?.let { fmt.format(Date(it)) } ?: "--:--",
+                text = first?.let { fmt.format(Date(it)) } ?: "--:--:--",
                 color = CodeColors.LineNumber,
                 fontSize = 9.sp,
                 fontFamily = FontFamily.Monospace,
@@ -402,7 +406,7 @@ fun PowerChart(
                 maxLines = 1,
             )
             Text(
-                text = last?.let { fmt.format(Date(it)) } ?: "--:--",
+                text = last?.let { fmt.format(Date(it)) } ?: "--:--:--",
                 color = CodeColors.LineNumber,
                 fontSize = 9.sp,
                 fontFamily = FontFamily.Monospace,

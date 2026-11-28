@@ -522,7 +522,8 @@ private fun SampleList(
     val currentRows by rememberUpdatedState(rows)
     // 加载中锁：snapshotFlow 的触发比状态更新快，防止同一批连拉两次
     val loading = remember { mutableStateOf(false) }
-    val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+    // 时间列显示完整日期时间（记录最多保留 24 小时，不带日期分不清是哪天）
+    val fmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()) }
     val hScroll = rememberScrollState()
 
     // 版本自增 = 记录器有新样本。只拉比"当前最新一条"更新的插到顶部，
@@ -602,7 +603,8 @@ private fun SampleList(
                         .background(CodeColors.PanelAlt)
                         .padding(horizontal = 12.dp, vertical = 7.dp),
                 ) {
-                    ListHeaderCell("时间", 78.dp)
+                    // "yyyy-MM-dd HH:mm:ss" 共 19 个等宽字符，11sp 等宽约 126dp
+                    ListHeaderCell("时间", 130.dp)
                     ListHeaderCell("功率 W", 66.dp)
                     ListHeaderCell("电压 V", 62.dp)
                     ListHeaderCell(if (unitMa) "电流 mA" else "电流 uA", 74.dp)
@@ -620,7 +622,7 @@ private fun SampleList(
                                 Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                ListCell(fmt.format(Date(sample.timestamp)), 78.dp, CodeColors.TextDim)
+                                ListCell(fmt.format(Date(sample.timestamp)), 130.dp, CodeColors.TextDim)
                                 ListCell(
                                     String.format(Locale.US, "%.2f", sample.powerW(scale)),
                                     66.dp,
