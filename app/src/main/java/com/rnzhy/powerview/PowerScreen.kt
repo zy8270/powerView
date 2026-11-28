@@ -770,44 +770,40 @@ private fun SampleList(
     // 带稳定 key 的 LazyColumn 会把滚动位置锚在第一可见项上——新样本插进顶部后
     // 用户仍停在原来那行，看起来像"列表不动了"；所以停在绝对顶部时主动跳回
     // item 0 跟随最新，往下翻过就保持锚点不动。
+    //
+    // loadedSource 记录当前列表已加载的数据来源（"" = 电池，did = 插座）：
+    // 切换数据源时必须**整表清空重拉**——rows 是 remember 状态，换源后仍残留
+    // 旧设备的数据，其最新时间戳会把新设备的记录全部过滤掉，列表看起来不刷新。
+    var loadedSource by remember { mutableStateOf<String?>(null) }
+
     LaunchedEffect(version, plugDid) {
-        if (plugDid != null) {
-            val rec = PlugManager.recorder(plugDid)
-            if (rec.size() == 0) {
-                rows = emptyList()
-                reachedOldest = false
-                return@LaunchedEffect
-            }
-            val newest = rows.firstOrNull()?.timestamp
-            val fresh = if (newest == null) {
-                rec.recent(limit = LIST_BATCH)
-            } else {
-                rec.recentAfter(newest, limit = LIST_BATCH)
-            }
-            if (fresh.isNotEmpty()) {
-                val wasAtTop = listState.firstVisibleItemIndex == 0 &&
-                    listState.firstVisibleItemScrollOffset == 0
-                rows = fresh + rows
-                if (wasAtTop) listState.scrollToItem(0)
-            }
-            return@LaunchedEffect
-        }
-        if (PowerRecorder.size() == 0) {
+        val sourceKey = plugDid ?: ""
+        val switching = loadedSource != sourceKey
+        val rec = plugDid?.let { PlugManager.recorder(it) }
+        val emptyNow = if (rec != null) rec.size() == 0 else PowerRecorder.size() == 0
+        if (emptyNow) {
             rows = emptyList()
             reachedOldest = false
+            loadedSource = sourceKey
             return@LaunchedEffect
         }
         val newest = rows.firstOrNull()?.timestamp
-        val fresh = if (newest == null) {
-            PowerRecorder.recent(limit = LIST_BATCH)
+        val fresh = if (switching || newest == null) {
+            // 换了数据源（或首次加载）：整批重拉，旧设备的数据一行都不保留
+            if (rec != null) rec.recent(limit = LIST_BATCH) else PowerRecorder.recent(limit = LIST_BATCH)
         } else {
-            PowerRecorder.recentAfter(newest, limit = LIST_BATCH)
+            if (rec != null) rec.recentAfter(newest, limit = LIST_BATCH) else PowerRecorder.recentAfter(newest, limit = LIST_BATCH)
+        }
+        loadedSource = sourceKey
+        if (switching) {
+            rows = emptyList()
+            reachedOldest = false
         }
         if (fresh.isNotEmpty()) {
             val wasAtTop = listState.firstVisibleItemIndex == 0 &&
                 listState.firstVisibleItemScrollOffset == 0
-            rows = fresh + rows
-            if (wasAtTop) listState.scrollToItem(0)
+            rows = fresh + if (switching) emptyList() else rows
+            if (wasAtTop || switching) listState.scrollToItem(0)
         }
     }
 
