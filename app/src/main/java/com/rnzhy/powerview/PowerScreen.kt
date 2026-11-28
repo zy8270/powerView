@@ -107,12 +107,25 @@ private val ListIntervals = listOf(
 @Composable
 fun PowerScreen(
     onEnterAod: () -> Unit,
+    onOpenAccount: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val settings by Prefs.settings.collectAsState()
     val recorderVersion by PowerRecorder.version.collectAsState()
     val liveInfo by PowerState.info.collectAsState()
     val running by PowerRecorder.running.collectAsState()
+
+    // ---------------- 插座（小米账号）数据源 ----------------
+    val plugDevices by PlugManager.devices.collectAsState()
+    val plugLiveMap by PlugManager.live.collectAsState()
+    val plugVersion by PlugManager.version.collectAsState()
+    val plugProfiles by PlugManager.profiles.collectAsState()
+    // 账号版本号变化（登录/登出）时触发重绘，顶栏小人的点亮态才跟得上
+    val accountVersion by MiAccount.version.collectAsState()
+
+    // 有效数据源：记忆的插座若已不在清单里（登出/换设备），回落本机电池
+    val activePlug = plugDevices.firstOrNull { it.did == settings.miActiveDid }
+    val plugLive = activePlug?.let { plugLiveMap[it.did] }
 
     val scale = remember(settings.dualCell, settings.currentUnitMa) { DisplayScale.of(settings) }
 
@@ -137,22 +150,43 @@ fun PowerScreen(
         settings.window,
         panOffsetMs,
         recorderVersion,
+        plugVersion,
+        activePlug?.did,
     ) {
         val now = System.currentTimeMillis()
         val windowMs = settings.window.millis
         val end = now - panOffsetMs
         val start = end - windowMs
-        val span = PowerRecorder.span()
         val live = panOffsetMs == 0L
-        val samples = if (live) {
-            PowerRecorder.query(start, maxPoints = 300)
+        val plug = activePlug
+        val samples: List<PowerSample>
+        val rawEnergy: ChartEnergy
+        val spanMinutes: Long
+        val totalCount: Int
+        if (plug == null) {
+            val span = PowerRecorder.span()
+            samples = if (live) {
+                PowerRecorder.query(start, maxPoints = 300)
+            } else {
+                PowerRecorder.queryRange(start, end, maxPoints = 300)
+            }
+            // 能量与曲线同一窗口，但直接对原始记录积分（曲线降采样保留峰值，不能拿来积分）
+            rawEnergy = PowerRecorder.energyBetween(start, if (live) end + 1 else end)
+            spanMinutes = if (span == null) 0 else (span.last - span.first) / 60_000L
+            totalCount = PowerRecorder.size()
         } else {
-            PowerRecorder.queryRange(start, end, maxPoints = 300)
+            val rec = PlugManager.recorder(plug.did)
+            val span = rec.span()
+            samples = if (live) {
+                rec.query(start, maxPoints = 300)
+            } else {
+                rec.queryRange(start, end, maxPoints = 300)
+            }
+            rawEnergy = rec.energyBetween(start, if (live) end + 1 else end)
+            spanMinutes = if (span == null) 0 else (span.last - span.first) / 60_000L
+            totalCount = rec.size()
         }
-        // 能量与曲线同一窗口，但直接对原始记录积分（曲线降采样保留峰值，不能拿来积分）
-        val rawEnergy = PowerRecorder.energyBetween(start, if (live) end + 1 else end)
-        val spanMinutes = if (span == null) 0 else (span.last - span.first) / 60_000L
-        value = ChartData(samples, spanMinutes, PowerRecorder.size(), rawEnergy)
+        value = ChartData(samples, spanMinutes, totalCount, rawEnergy)
     }
 
     val maxPanMs = remember(chartData.spanMinutes, settings.window) {
@@ -175,6 +209,9 @@ fun PowerScreen(
                 PowerTopBar(
                     title = "功率计",
                     onSettingsClick = { drawerOpen = true },
+                    onAccountClick = onOpenAccount,
+                    // accountVersion 参与 key 语义：登录/登出后 accountActive 才会刷新
+                    accountActive = accountVersion >= 0 && MiAccount.loggedIn(),
                 )
 
                 Column(
@@ -185,20 +222,40 @@ fun PowerScreen(
                 ) {
                     StatusBar(running = running)
 
-                    PowerHeadline(
-                        info = liveInfo,
-                        onClick = onEnterAod,
-                    )
+                    if (activePlug == null) {
+                        PowerHeadline(
+                            info = liveInfo,
+                            onClick = onEnterAod,
+                        )
+                    } else {
+                        PlugHeadline(
+                            device = activePlug,
+                            live = plugLive,
+                            fallbackSample = chartData.samples.lastOrNull(),
+                        )
+                    }
 
                     Spacer(Modifier.height(8.dp))
+
+                    // ---------------- 数据源切换（登录后且发现插座时出现） ----------------
+                    if (plugDevices.isNotEmpty()) {
+                        SourceSelector(
+                            plugs = plugDevices,
+                            activeDid = activePlug?.did.orEmpty(),
+                            onSelect = { did -> Prefs.setMiActiveDid(did) },
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
 
                     // ---------------- 视图切换 ----------------
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "充电功率记录",
+                            text = if (activePlug == null) "充电功率记录" else activePlug.name,
                             color = CodeColors.Text,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                         Spacer(Modifier.width(7.dp))
                         // 记录总时长（不看曲线窗口，就是落盘数据跨了多久）
@@ -221,21 +278,32 @@ fun PowerScreen(
                     Spacer(Modifier.height(10.dp))
 
                     when (settings.viewMode) {
-                        ViewMode.CHART -> ChartCard(
-                            data = chartData,
-                            settings = settings,
-                            scale = scale,
-                            panOffsetMs = panOffsetMs,
-                            onPan = { delta ->
-                                panOffsetMs = (panOffsetMs + delta).coerceIn(0L, maxPanMs)
-                            },
-                        )
+                        ViewMode.CHART -> {
+                            val plugMetrics = visibleMetrics(settings, plugProfiles[activePlug?.did ?: ""])
+                            ChartCard(
+                                data = chartData,
+                                settings = settings,
+                                scale = if (activePlug == null) scale else DisplayScale.Identity,
+                                metrics = plugMetrics,
+                                metricCandidates = if (activePlug == null) {
+                                    Metric.Togglable
+                                } else {
+                                    Metric.Togglable.filter { it in plugMetrics }
+                                },
+                                energyLabels = if (activePlug == null) "充入" to "放电" else "用电" to "待机",
+                                panOffsetMs = panOffsetMs,
+                                onPan = { delta ->
+                                    panOffsetMs = (panOffsetMs + delta).coerceIn(0L, maxPanMs)
+                                },
+                            )
+                        }
 
                         ViewMode.LIST -> SampleList(
-                            version = recorderVersion,
-                            scale = scale,
-                            unitMa = settings.currentUnitMa,
+                            version = if (activePlug == null) recorderVersion else plugVersion,
+                            scale = if (activePlug == null) scale else DisplayScale.Identity,
+                            unitMa = settings.currentUnitMa && activePlug == null,
                             intervalMs = settings.listIntervalMs,
+                            plugDid = activePlug?.did,
                         )
                     }
 
@@ -252,6 +320,8 @@ fun PowerScreen(
                         sampleCount = chartData.totalCount,
                         expanded = debugExpanded,
                         onToggleExpanded = { debugExpanded = !debugExpanded },
+                        plugDevice = activePlug,
+                        plugLive = plugLive,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp)
@@ -331,6 +401,163 @@ private fun PowerHeadline(
     }
 }
 
+/**
+ * 数据源切换行：电池 + 各插座。插座多时横向滚动。
+ * 有在线状态的插座名前面带小圆点。
+ */
+@Composable
+private fun SourceSelector(
+    plugs: List<MiDevice>,
+    activeDid: String,
+    onSelect: (String) -> Unit,
+) {
+    val liveMap by PlugManager.live.collectAsState()
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(CodeColors.PanelAlt)
+            .horizontalScroll(rememberScrollState())
+            .padding(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SourceChip(
+            label = "本机电池",
+            selected = activeDid.isEmpty(),
+            onClick = { onSelect("") },
+        )
+        plugs.forEach { plug ->
+            val online = liveMap[plug.did]?.transport?.let { it != "离线" } ?: false
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (plug.did == activeDid) CodeColors.Accent else Color.Transparent)
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { MutableInteractionSource() },
+                        onClick = { onSelect(plug.did) },
+                    )
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (online) CodeColors.Charging else CodeColors.TextDim.copy(alpha = 0.6f),
+                        ),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = plug.name.ifEmpty { plug.model },
+                    color = if (plug.did == activeDid) Color.White else CodeColors.TextDim,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SourceChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (selected) CodeColors.Accent else Color.Transparent)
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+    ) {
+        Text(
+            text = label,
+            color = if (selected) Color.White else CodeColors.TextDim,
+            fontSize = 12.sp,
+            maxLines = 1,
+        )
+    }
+}
+
+/** 插座数据源的大数字标题：实时功率 + 开关状态 + 采集通道。 */
+@Composable
+private fun PlugHeadline(
+    device: MiDevice,
+    live: PlugLive?,
+    fallbackSample: PowerSample?,
+) {
+    // 采样还没回来时用最近一条落盘记录兜底显示
+    val powerText = live?.reading?.let {
+        String.format(Locale.US, "%.2f", it.powerW)
+    } ?: fallbackSample?.let {
+        String.format(Locale.US, "%.2f", it.rawPowerW)
+    } ?: "--.--"
+    val on = live?.switchOn
+    val label = buildString {
+        append(device.name.ifEmpty { device.model })
+        live?.let {
+            append(" · ${it.transport}")
+            if (it.rttMs > 0) append(" ${it.rttMs}ms")
+        }
+    }
+    val labelColor = when (on) {
+        true -> CodeColors.Charging
+        false -> CodeColors.TextDim
+        null -> CodeColors.TextDim
+    }
+    val stateText = when (on) {
+        true -> "已接通"
+        false -> "已断开"
+        null -> ""
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(text = label, color = CodeColors.TextDim, fontSize = 12.sp, maxLines = 1)
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                text = powerText,
+                color = CodeColors.Text,
+                fontSize = 84.sp,
+                fontWeight = FontWeight.Light,
+                letterSpacing = 0.sp,
+            )
+            Text(
+                text = "W",
+                color = CodeColors.TextDim,
+                fontSize = 17.sp,
+                modifier = Modifier.padding(bottom = 14.dp, start = 3.dp),
+            )
+        }
+        if (stateText.isNotEmpty()) {
+            Text(text = stateText, color = labelColor, fontSize = 11.sp)
+        }
+    }
+}
+
+/** 曲线可见指标：电池用设置全集；插座只有电压/电流（+设备支持的温度），电量不适用。 */
+private fun visibleMetrics(
+    settings: AppSettings,
+    profile: PlugProfile?,
+): Set<Metric> {
+    val available = buildSet {
+        add(Metric.VOLTAGE)
+        add(Metric.CURRENT)
+        if (profile?.temperaturePiid != null && profile.temperaturePiid > 0) add(Metric.TEMPERATURE)
+    }
+    return settings.metrics intersect available
+}
+
 @Composable
 private fun SegmentedToggle(
     options: List<String>,
@@ -372,6 +599,9 @@ private fun ChartCard(
     data: ChartData,
     settings: AppSettings,
     scale: DisplayScale,
+    metrics: Set<Metric>,
+    metricCandidates: List<Metric>,
+    energyLabels: Pair<String, String>,
     panOffsetMs: Long,
     onPan: (Long) -> Unit,
 ) {
@@ -399,7 +629,8 @@ private fun ChartCard(
                 Spacer(Modifier.weight(1f))
                 // 紧凑格式：充入0.1Wh 放电0.0mWh——数字与单位之间不加空格才放得下
                 Text(
-                    text = "充入${formatEnergy(energy.chargedWh)} 放电${formatEnergy(energy.dischargedWh)}",
+                    text = "${energyLabels.first}${formatEnergy(energy.chargedWh)} " +
+                        "${energyLabels.second}${formatEnergy(energy.dischargedWh)}",
                     color = CodeColors.TextDim,
                     fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
@@ -410,14 +641,14 @@ private fun ChartCard(
             }
             Spacer(Modifier.height(10.dp))
             if (data.samples.isEmpty()) {
-                EmptyHint("暂无数据，插上充电器后开始记录")
+                EmptyHint("暂无数据，登录小米账号并添加插座后开始记录")
             } else {
                 PowerChart(
                     samples = data.samples,
                     windowMs = settings.window.millis,
                     panOffsetMs = panOffsetMs,
                     scale = scale,
-                    metrics = settings.metrics,
+                    metrics = metrics,
                     onPan = onPan,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -425,7 +656,8 @@ private fun ChartCard(
             Spacer(Modifier.height(10.dp))
             // 指标勾选 + 当前值：功率常驻不在此列，可勾选电量/电压/电流/温度
             MetricToggles(
-                selected = settings.metrics,
+                selected = metrics,
+                candidates = metricCandidates,
                 current = data.samples.lastOrNull(),
                 scale = scale,
                 onToggle = { Prefs.toggleMetric(it) },
@@ -515,6 +747,7 @@ private fun SampleList(
     scale: DisplayScale,
     unitMa: Boolean,
     intervalMs: Long,
+    plugDid: String? = null,
 ) {
     var rows by remember { mutableStateOf(emptyList<PowerSample>()) }
     var reachedOldest by remember { mutableStateOf(false) }
@@ -531,7 +764,28 @@ private fun SampleList(
     // 带稳定 key 的 LazyColumn 会把滚动位置锚在第一可见项上——新样本插进顶部后
     // 用户仍停在原来那行，看起来像"列表不动了"；所以停在绝对顶部时主动跳回
     // item 0 跟随最新，往下翻过就保持锚点不动。
-    LaunchedEffect(version) {
+    LaunchedEffect(version, plugDid) {
+        if (plugDid != null) {
+            val rec = PlugManager.recorder(plugDid)
+            if (rec.size() == 0) {
+                rows = emptyList()
+                reachedOldest = false
+                return@LaunchedEffect
+            }
+            val newest = rows.firstOrNull()?.timestamp
+            val fresh = if (newest == null) {
+                rec.recent(limit = LIST_BATCH)
+            } else {
+                rec.recentAfter(newest, limit = LIST_BATCH)
+            }
+            if (fresh.isNotEmpty()) {
+                val wasAtTop = listState.firstVisibleItemIndex == 0 &&
+                    listState.firstVisibleItemScrollOffset == 0
+                rows = fresh + rows
+                if (wasAtTop) listState.scrollToItem(0)
+            }
+            return@LaunchedEffect
+        }
         if (PowerRecorder.size() == 0) {
             rows = emptyList()
             reachedOldest = false
@@ -561,7 +815,7 @@ private fun SampleList(
     // （1 分钟间隔时 200 条原始记录只出 3~4 行），按原始行比的话 lastVisible
     // 永远够不到阈值，列表就卡死在第一批。intervalMs 参与触发判断，所以
     // 加进 key：切换间隔时重启收集器，避免闭包捕获旧值。
-    LaunchedEffect(listState, intervalMs) {
+    LaunchedEffect(listState, intervalMs, plugDid) {
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
             .collect { lastVisible ->
                 if (currentRows.isEmpty() || reachedOldest || loading.value) return@collect
@@ -574,7 +828,11 @@ private fun SampleList(
                 var added = 0
                 var lastBucket = currentRows.last().timestamp / intervalMs
                 while (!reachedOldest && added < LIST_DISPLAY_BATCH) {
-                    val older = PowerRecorder.recentBefore(currentRows.last().timestamp, LIST_BATCH)
+                    val older = if (plugDid != null) {
+                        PlugManager.recorder(plugDid).recentBefore(currentRows.last().timestamp, LIST_BATCH)
+                    } else {
+                        PowerRecorder.recentBefore(currentRows.last().timestamp, LIST_BATCH)
+                    }
                     if (older.isEmpty()) {
                         reachedOldest = true
                     } else {
@@ -609,7 +867,7 @@ private fun SampleList(
                     ListHeaderCell("电压 V", 62.dp)
                     ListHeaderCell(if (unitMa) "电流 mA" else "电流 uA", 74.dp)
                     ListHeaderCell("温度 °C", 62.dp)
-                    ListHeaderCell("电量 %", 56.dp)
+                    ListHeaderCell(if (plugDid != null) "开关" else "电量 %", 56.dp)
                 }
                 HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
                 if (display.isEmpty()) {
@@ -646,12 +904,22 @@ private fun SampleList(
                                     62.dp,
                                     CodeColors.TemperatureLine,
                                 )
-                                ListCell(
-                                    if (sample.levelPercent < 0) "--"
-                                    else sample.levelPercent.toString(),
-                                    56.dp,
-                                    CodeColors.TextDim,
-                                )
+                                if (plugDid != null) {
+                                    // 插座数据源：末列显示开关状态（记录里就是开关位）
+                                    ListCell(
+                                        if (sample.charging) "开" else "关",
+                                        56.dp,
+                                        if (sample.charging) CodeColors.Charging else CodeColors.TextDim,
+                                        bold = true,
+                                    )
+                                } else {
+                                    ListCell(
+                                        if (sample.levelPercent < 0) "--"
+                                        else sample.levelPercent.toString(),
+                                        56.dp,
+                                        CodeColors.TextDim,
+                                    )
+                                }
                             }
                             HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.4f))
                         }

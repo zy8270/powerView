@@ -494,6 +494,7 @@ private fun ChartBubble(
  *
  * 只有两行：第一行「短线 + 名称 + 单位」，第二行数值。
  * 功率是常驻主曲线，不在这里——按钮里是电量 / 电压 / 电流 / 温度。
+ * [candidates] 决定展示哪几个按钮（插座数据源没有电量）。
  */
 @Composable
 fun MetricToggles(
@@ -502,12 +503,13 @@ fun MetricToggles(
     scale: DisplayScale,
     onToggle: (Metric) -> Unit,
     modifier: Modifier = Modifier,
+    candidates: List<Metric> = Metric.Togglable,
 ) {
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Metric.Togglable.forEach { metric ->
+        candidates.forEach { metric ->
             val on = metric in selected
             // 未选中也用同一套配色，否则放电时按钮颜色和曲线对不上。
             // 按钮里是小字，用比曲线亮一档的 uiColor。

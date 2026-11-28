@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -148,11 +149,13 @@ fun RightSideDrawer(
     }
 }
 
-/** 顶栏：标题居中，右侧齿轮。 */
+/** 顶栏：标题居中，左侧账号（小人），右侧齿轮。 */
 @Composable
 fun PowerTopBar(
     title: String,
     onSettingsClick: () -> Unit,
+    onAccountClick: () -> Unit,
+    accountActive: Boolean,
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -171,6 +174,26 @@ fun PowerTopBar(
             modifier = Modifier.align(Alignment.Center),
             maxLines = 1,
         )
+        // 左侧：小米账号入口，与右上角设置对称；登录后小人点亮
+        Box(
+            Modifier
+                .align(Alignment.CenterStart)
+                .size(40.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() },
+                    onClick = onAccountClick,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Person,
+                contentDescription = "小米账号",
+                tint = if (accountActive) CodeColors.Charging else CodeColors.Text,
+                modifier = Modifier.size(22.dp),
+            )
+        }
         Box(
             Modifier
                 .align(Alignment.CenterEnd)

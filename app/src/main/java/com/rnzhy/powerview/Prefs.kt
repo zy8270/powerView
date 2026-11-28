@@ -109,6 +109,10 @@ data class AppSettings(
     val listIntervalMs: Long = 1_000L,
     /** 用户主动点了"停止"。为 true 时保活机制不再自动拉起服务。 */
     val userStopped: Boolean = false,
+    /** 当前曲线数据源："" = 本机电池，否则为插座 did。 */
+    val miActiveDid: String = "",
+    /** 插座曲线记录开关（关闭后仍显示实时值，但不落盘）。 */
+    val plugRecordEnabled: Boolean = true,
 )
 
 /**
@@ -131,6 +135,8 @@ object Prefs {
     private const val KEY_SHOW_DEBUG = "show_debug_panel"
     private const val KEY_LIST_INTERVAL = "list_interval_ms"
     private const val KEY_USER_STOPPED = "user_stopped"
+    private const val KEY_MI_ACTIVE = "mi_active_did"
+    private const val KEY_PLUG_RECORD = "plug_record_enabled"
 
     @Volatile
     private var appContext: Context? = null
@@ -194,6 +200,11 @@ object Prefs {
 
     fun setUserStopped(stopped: Boolean) = update { it.copy(userStopped = stopped) }
 
+    /** 切换曲线数据源（"" = 本机电池）。 */
+    fun setMiActiveDid(did: String) = update { it.copy(miActiveDid = did) }
+
+    fun setPlugRecordEnabled(enabled: Boolean) = update { it.copy(plugRecordEnabled = enabled) }
+
     private fun update(transform: (AppSettings) -> AppSettings) {
         val next = transform(_settings.value)
         if (next == _settings.value) return
@@ -213,6 +224,8 @@ object Prefs {
             putBoolean(KEY_SHOW_DEBUG, next.showDebugPanel)
             putLong(KEY_LIST_INTERVAL, next.listIntervalMs)
             putBoolean(KEY_USER_STOPPED, next.userStopped)
+            putString(KEY_MI_ACTIVE, next.miActiveDid)
+            putBoolean(KEY_PLUG_RECORD, next.plugRecordEnabled)
         }
     }
 
@@ -247,6 +260,8 @@ object Prefs {
             ),
             showDebugPanel = p.getBoolean(KEY_SHOW_DEBUG, true),
             userStopped = p.getBoolean(KEY_USER_STOPPED, false),
+            miActiveDid = p.getString(KEY_MI_ACTIVE, "") ?: "",
+            plugRecordEnabled = p.getBoolean(KEY_PLUG_RECORD, true),
         )
     }
 }

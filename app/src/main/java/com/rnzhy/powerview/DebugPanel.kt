@@ -65,9 +65,11 @@ fun DebugPanel(
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     modifier: Modifier = Modifier,
+    plugDevice: MiDevice? = null,
+    plugLive: PlugLive? = null,
 ) {
-    val lines = remember(info, settings, recordedMinutes, sampleCount) {
-        buildDebugLines(info, settings, recordedMinutes, sampleCount)
+    val lines = remember(info, settings, recordedMinutes, sampleCount, plugDevice, plugLive) {
+        buildDebugLines(info, settings, recordedMinutes, sampleCount, plugDevice, plugLive)
     }
 
     Column(
@@ -211,14 +213,66 @@ private fun buildDebugLines(
     settings: AppSettings,
     recordedMinutes: Long,
     sampleCount: Int,
+    plugDevice: MiDevice? = null,
+    plugLive: PlugLive? = null,
 ): List<DebugLine> {
     val lines = mutableListOf<DebugLine>()
-    if (info == null) {
+
+    // ---------------- 插座（当前曲线数据源为插座时优先展示） ----------------
+    if (plugDevice != null) {
+        val r = plugLive?.reading
         lines += DebugLine(
-            key = "status",
-            value = "\"等待电池数据\"",
+            key = "plug",
+            value = "\"${plugDevice.name.ifEmpty { plugDevice.model }}\"",
             valueColor = CodeColors.String,
+            comment = plugDevice.model,
         )
+        lines += DebugLine(
+            key = "transport",
+            value = "\"${plugLive?.transport ?: "等待"}\"",
+            valueColor = if (plugLive?.transport == "LAN") CodeColors.Charging else CodeColors.Type,
+            comment = if (plugLive != null && plugLive.rttMs > 0) "${plugLive.rttMs}ms" else null,
+        )
+        if (r != null) {
+            lines += DebugLine(
+                key = "p.voltage",
+                value = String.format(Locale.US, "%.1f V", r.voltageV),
+                comment = "raw=${r.rawVoltage}",
+            )
+            lines += DebugLine(
+                key = "p.current",
+                value = String.format(Locale.US, "%.3f A", r.currentA),
+                comment = "raw=${r.rawCurrent}",
+            )
+            lines += DebugLine(
+                key = "p.power",
+                value = String.format(Locale.US, "%.2f W", r.powerW),
+                comment = "raw=${r.rawPower}",
+            )
+            lines += DebugLine(
+                key = "p.switch",
+                value = plugLive?.switchOn?.toString() ?: "-",
+                valueColor = if (plugLive?.switchOn == true) CodeColors.Charging else CodeColors.Discharging,
+            )
+        }
+        plugLive?.error?.let {
+            lines += DebugLine(
+                key = "plugError",
+                value = "\"$it\"",
+                valueColor = CodeColors.Discharging,
+                highlight = true,
+            )
+        }
+    }
+
+    if (info == null) {
+        if (plugDevice == null) {
+            lines += DebugLine(
+                key = "status",
+                value = "\"等待电池数据\"",
+                valueColor = CodeColors.String,
+            )
+        }
         return lines
     }
 

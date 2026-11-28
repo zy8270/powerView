@@ -47,6 +47,8 @@ class MainActivity : ComponentActivity() {
 
         Prefs.init(this)
         PowerRecorder.init(this)
+        MiAccount.init(this)
+        PlugManager.init(this)
 
         // 深色 UI 需要浅色系统栏图标
         WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -66,6 +68,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             PowerViewTheme {
                 var aodMode by remember { mutableStateOf(false) }
+                // 小米账号 / 插座管理全屏页（左上角小人图标进入）
+                var accountOpen by remember { mutableStateOf(false) }
                 val view = LocalView.current
 
                 // 进入伪息屏时隐藏状态栏/导航栏并保持常亮，退出时恢复
@@ -86,6 +90,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 androidx.activity.compose.BackHandler(enabled = aodMode) { aodMode = false }
+                androidx.activity.compose.BackHandler(enabled = accountOpen) { accountOpen = false }
 
                 val liveInfo by PowerState.info.collectAsState()
 
@@ -94,7 +99,10 @@ class MainActivity : ComponentActivity() {
                         .fillMaxSize()
                         .background(CodeColors.Background)
                 ) {
-                    PowerScreen(onEnterAod = { aodMode = true })
+                    PowerScreen(
+                        onEnterAod = { aodMode = true },
+                        onOpenAccount = { accountOpen = true },
+                    )
 
                     AnimatedVisibility(
                         visible = aodMode,
@@ -106,6 +114,15 @@ class MainActivity : ComponentActivity() {
                             levelPercent = liveInfo?.levelPercent ?: 0,
                             onExit = { aodMode = false },
                         )
+                    }
+
+                    // 账号页盖在最上层（含伪息屏之上——息屏时不会点到它）
+                    AnimatedVisibility(
+                        visible = accountOpen,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                    ) {
+                        MiAccountScreen(onClose = { accountOpen = false })
                     }
                 }
             }

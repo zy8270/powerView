@@ -92,6 +92,7 @@ class ChargingPowerService : Service() {
         super.onCreate()
         Prefs.init(this)
         PowerRecorder.init(this)
+        PlugManager.init(this)
         ensureChannel()
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         observeOverlaySetting()
@@ -115,6 +116,8 @@ class ChargingPowerService : Service() {
         if (loopJob?.isActive != true) {
             loopJob = scope.launch { samplingLoop() }
         }
+        // 已登录且发现过插座时，插座的局域网采样循环随前台服务一起跑
+        PlugManager.startSampler()
 
         return START_STICKY
     }
@@ -133,6 +136,7 @@ class ChargingPowerService : Service() {
         PowerRecorder.setRunning(false)
         runCatching { unregisterReceiver(batteryReceiver) }
         loopJob?.cancel()
+        PlugManager.stopSampler()
         detachOverlay()
         releaseWakeLock()
         PowerRecorder.flush()
@@ -334,6 +338,7 @@ class ChargingPowerService : Service() {
         Prefs.setUserStopped(true)
         loopJob?.cancel()
         loopJob = null
+        PlugManager.stopSampler()
         detachOverlay()
         releaseWakeLock()
         PowerKeepAlive.cancelAll(this)
