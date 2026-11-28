@@ -529,12 +529,8 @@ private fun PlugDeviceRow(
                     if (r == null) {
                         "${it.transport}${it.error?.let { e -> " · $e" } ?: ""}"
                     } else {
-                        // 电压/电流属性可能不存在（如 cuco v3），NaN 显示为「—」
-                        fun f(v: Float, fmt: String, suffix: String): String =
-                            if (v.isNaN()) "—$suffix" else String.format(java.util.Locale.US, fmt, v) + suffix
-                        f(r.powerW, "%.1f", "W") + " · " +
-                            f(r.voltageV, "%.1f", "V") + " · " +
-                            f(r.currentA, "%.3f", "A") + " · " + it.transport +
+                        // 统一只显示功率（插座只有输出语义，电压/电流不展示）
+                        String.format(java.util.Locale.US, "%.1f", r.powerW) + "W · " + it.transport +
                             (it.rttMs.takeIf { ms -> ms > 0 }?.let { ms -> " ${ms}ms" } ?: "")
                     }
                 } ?: device.model

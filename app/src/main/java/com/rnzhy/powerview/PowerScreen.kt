@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -34,10 +35,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -237,26 +243,27 @@ fun PowerScreen(
 
                     Spacer(Modifier.height(8.dp))
 
-                    // ---------------- 数据源切换（登录后且发现插座时出现） ----------------
-                    if (plugDevices.isNotEmpty()) {
-                        SourceSelector(
-                            plugs = plugDevices,
-                            activeDid = activePlug?.did.orEmpty(),
-                            onSelect = { did -> Prefs.setMiActiveDid(did) },
-                        )
-                        Spacer(Modifier.height(10.dp))
-                    }
-
-                    // ---------------- 视图切换 ----------------
+                    // ---------------- 数据源下拉 + 视图切换（同一行，切换钮右对齐） ----------------
+                    // 设备名标题与数据源横栏信息重复，合并为一个「设备：xx ▼」下拉，
+                    // 点开列出全部数据源（本机电池 + 各插座），多设备时也能放下
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = if (activePlug == null) "充电功率记录" else activePlug.name,
-                            color = CodeColors.Text,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
+                        if (plugDevices.isNotEmpty()) {
+                            SourceDropdown(
+                                label = activePlug?.let { it.name.ifEmpty { it.model } } ?: "本机电池",
+                                plugs = plugDevices,
+                                liveMap = plugLiveMap,
+                                selectedDid = activePlug?.did ?: "",
+                                onSelect = { did -> Prefs.setMiActiveDid(did) },
+                            )
+                        } else {
+                            Text(
+                                text = "充电功率记录",
+                                color = CodeColors.Text,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
                         Spacer(Modifier.width(7.dp))
                         // 记录总时长（不看曲线窗口，就是落盘数据跨了多久）
                         Text(
@@ -416,87 +423,94 @@ private fun PowerHeadline(
 }
 
 /**
- * 数据源切换行：电池 + 各插座。插座多时横向滚动。
- * 有在线状态的插座名前面带小圆点。
+ * 数据源下拉：设备：xx + 展开箭头，点开列出「本机电池 + 各插座」供选择。
+ * 插座多时下拉列表自动滚动，不再像横排 chips 那样放不下。
  */
 @Composable
-private fun SourceSelector(
+private fun SourceDropdown(
+    label: String,
     plugs: List<MiDevice>,
-    activeDid: String,
+    liveMap: Map<String, PlugLive>,
+    selectedDid: String,
     onSelect: (String) -> Unit,
 ) {
-    val liveMap by PlugManager.live.collectAsState()
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(CodeColors.PanelAlt)
-            .horizontalScroll(rememberScrollState())
-            .padding(2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        SourceChip(
-            label = "本机电池",
-            selected = activeDid.isEmpty(),
-            onClick = { onSelect("") },
-        )
-        plugs.forEach { plug ->
-            val online = liveMap[plug.did]?.transport?.let { it != "离线" } ?: false
-            Row(
-                Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(if (plug.did == activeDid) CodeColors.Accent else Color.Transparent)
-                    .clickable(
-                        indication = null,
-                        interactionSource = remember { MutableInteractionSource() },
-                        onClick = { onSelect(plug.did) },
-                    )
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (online) CodeColors.Charging else CodeColors.TextDim.copy(alpha = 0.6f),
-                        ),
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(CodeColors.PanelAlt)
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() },
+                    onClick = { expanded = true },
                 )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = plug.name.ifEmpty { plug.model },
-                    color = if (plug.did == activeDid) Color.White else CodeColors.TextDim,
-                    fontSize = 12.sp,
-                    maxLines = 1,
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(text = "设备：", color = CodeColors.TextDim, fontSize = 12.sp, maxLines = 1)
+            Text(
+                text = label,
+                color = CodeColors.Text,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                modifier = Modifier.widthIn(max = 150.dp),
+            )
+            Icon(
+                imageVector = Icons.Filled.ArrowDropDown,
+                contentDescription = "切换设备",
+                tint = CodeColors.TextDim,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = CodeColors.PanelAlt,
+        ) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "本机电池",
+                        color = if (selectedDid.isEmpty()) CodeColors.Accent else CodeColors.Text,
+                        fontSize = 12.5.sp,
+                    )
+                },
+                onClick = {
+                    expanded = false
+                    onSelect("")
+                },
+            )
+            plugs.forEach { plug ->
+                val online = liveMap[plug.did]?.transport?.let { it != "离线" } ?: false
+                DropdownMenuItem(
+                    leadingIcon = {
+                        Box(
+                            Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (online) CodeColors.Charging
+                                    else CodeColors.TextDim.copy(alpha = 0.5f),
+                                ),
+                        )
+                    },
+                    text = {
+                        Text(
+                            text = plug.name.ifEmpty { plug.model },
+                            color = if (plug.did == selectedDid) CodeColors.Accent else CodeColors.Text,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                        )
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelect(plug.did)
+                    },
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun SourceChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Box(
-        Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(if (selected) CodeColors.Accent else Color.Transparent)
-            .clickable(
-                indication = null,
-                interactionSource = remember { MutableInteractionSource() },
-                onClick = onClick,
-            )
-            .padding(horizontal = 12.dp, vertical = 5.dp),
-    ) {
-        Text(
-            text = label,
-            color = if (selected) Color.White else CodeColors.TextDim,
-            fontSize = 12.sp,
-            maxLines = 1,
-        )
     }
 }
 

@@ -222,19 +222,31 @@ class PowerOverlay(private val context: Context) {
     }
 
     fun refresh() {
-        // 优先用采样服务的最新值；服务未跑时退回记录里的最后一条
+        // 数值跟随首页选中的数据源：选了插座显示插座功率（插座只有输出语义，
+        // 符号恒为 "+" 粉蓝）；未选插座时保持本机电池（充电蓝 / 放电红）。
+        // 优先用实时采样，没跟上时退回该设备记录里的最后一条。
         val settings = Prefs.settings.value
-        val scale = DisplayScale.of(settings)
-        val info = PowerState.info.value
+        val activeDid = settings.miActiveDid
         val power: Float
         val charging: Boolean
-        if (info != null) {
-            power = info.powerW.toFloat()
-            charging = info.isCharging
+        if (activeDid.isNotEmpty()) {
+            val reading = PlugManager.live.value[activeDid]?.reading
+            power = when {
+                reading != null && !reading.powerW.isNaN() -> reading.powerW
+                else -> PlugManager.recorder(activeDid).lastSample()?.rawPowerW ?: Float.NaN
+            }
+            charging = true
         } else {
-            val last = PowerRecorder.latest.value
-            power = last?.powerW(scale) ?: Float.NaN
-            charging = last?.charging ?: false
+            val scale = DisplayScale.of(settings)
+            val info = PowerState.info.value
+            if (info != null) {
+                power = info.powerW.toFloat()
+                charging = info.isCharging
+            } else {
+                val last = PowerRecorder.latest.value
+                power = last?.powerW(scale) ?: Float.NaN
+                charging = last?.charging ?: false
+            }
         }
         val text = if (power.isNaN()) "--.-" else String.format(Locale.US, "%.1f", power)
         val signColor = if (charging) OVERLAY_SIGN_CHARGING else OVERLAY_SIGN_DISCHARGING

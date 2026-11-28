@@ -228,6 +228,11 @@ class PlugRecorder(private val did: String) {
     @Synchronized
     fun size(): Int = ring.count
 
+    /** 最近一条记录（悬浮窗在实时采样没跟上时兜底显示用）。 */
+    @Synchronized
+    fun lastSample(): PowerSample? =
+        if (ring.count == 0) null else ring.sampleAt(ring.count - 1)
+
     @Synchronized
     fun query(sinceMs: Long, maxPoints: Int = 300): List<PowerSample> {
         val end = span()?.last ?: return emptyList()
