@@ -677,12 +677,12 @@ private fun MiOAuthWebView(
         factory = { ctx ->
             val main = WebView(ctx)
             main.apply {
+                // TODO(诊断临时)：远程调试登录页，定位黑屏后移除
+                WebView.setWebContentsDebuggingEnabled(true)
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 settings.javaScriptCanOpenWindowsAutomatically = true
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
                 settings.userAgentString =
                     "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; ${Build.MODEL})" +
                     " AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
@@ -731,6 +731,42 @@ private fun MiOAuthWebView(
                             return true
                         }
                         return false
+                    }
+
+                    // ----------------------------------------------------------------
+                    // 视口修复：部分机型/WebView 上布局视口高度会被引擎算成 0
+                    // （100vh、height:100% 全部塌缩成 0px，登录页整页黑屏，
+                    // 而 window.innerHeight 与 fixed 定位正常——已在模拟器与真机
+                    // 上通过 DevTools 确认）。小米登录页的 html/body/#root 全是
+                    // 百分比高度链，一塌全塌。
+                    // 对策：注入一张 !important 的像素高度样式表（html 用
+                    // innerHeight 显式定高，body/#root 恢复 100% 链），并在页面
+                    // 生命周期的多个时机反复执行 + 监听 resize（旋转/软键盘）。
+                    // ----------------------------------------------------------------
+                    private fun viewportFixJs(): String = """
+                        (function(){
+                          var apply = function(){
+                            var h = window.innerHeight;
+                            if (!h || h < 100) return;
+                            var st = document.getElementById('pv_viewport_fix');
+                            if (!st) {
+                              st = document.createElement('style');
+                              st.id = 'pv_viewport_fix';
+                              document.head.appendChild(st);
+                            }
+                            st.textContent = 'html{height:' + h + 'px !important;} ' +
+                                'body,#root{height:100% !important;min-height:0 !important;}';
+                          };
+                          apply();
+                          setTimeout(apply, 400);
+                          setTimeout(apply, 1200);
+                          setTimeout(apply, 3000);
+                          window.addEventListener('resize', apply);
+                        })();
+                    """.trimIndent()
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        view?.evaluateJavascript(viewportFixJs(), null)
                     }
 
                     // 部分跳转不会走 shouldOverrideUrlLoading，兜一道
