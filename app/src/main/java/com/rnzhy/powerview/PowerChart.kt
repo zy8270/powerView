@@ -107,6 +107,8 @@ fun PowerChart(
     metrics: Set<Metric>,
     onPan: (Long) -> Unit,
     modifier: Modifier = Modifier,
+    /** 插座数据源：只有输出状态，功率曲线恒蓝，不按开关状态分段变红。 */
+    plugSource: Boolean = false,
 ) {
     val latestSample by rememberUpdatedState(samples.lastOrNull())
     // pointerInput 只在 windowMs 变化时重建，必须用 rememberUpdatedState 拿最新的回调，
@@ -273,8 +275,13 @@ fun PowerChart(
 
                         // 按每段各自的充放电状态取色：历史放电段保持深红，
                         // 只有插上充电器之后的那一段才是粉蓝，不会被整根覆盖。
+                        // 插座源只有输出状态：功率曲线恒蓝（开关开=蓝，无"放电"语义）。
                         fun colorOf(sample: PowerSample) =
-                            CodeColors.metricColor(metric, sample.charging)
+                            if (plugSource && isPower) {
+                                CodeColors.PowerLine
+                            } else {
+                                CodeColors.metricColor(metric, sample.charging)
+                            }
 
                         if (isPower) {
                             // 填充也要分段，否则整块底色只有一种颜色
@@ -379,6 +386,7 @@ fun PowerChart(
                         tapY = state.tapY,
                         plotWidthPx = plotSize.width,
                         timeFormatSec = timeFormatSec,
+                        plugSource = plugSource,
                     )
                 }
             }
@@ -426,6 +434,7 @@ private fun ChartBubble(
     tapY: Float,
     plotWidthPx: Int,
     timeFormatSec: SimpleDateFormat,
+    plugSource: Boolean = false,
 ) {
     var bubbleSize by remember { mutableStateOf(IntSize.Zero) }
     Column(
@@ -455,7 +464,8 @@ private fun ChartBubble(
         ordered.forEach { metric ->
             val value = sample.valueOf(metric, scale)
             if (value.isNaN()) return@forEach
-            val color = CodeColors.metricUiColor(metric, sample.charging)
+            // 插座源的功率恒蓝（同曲线）；其余指标颜色本就不随状态变化
+            val color = CodeColors.metricUiColor(metric, if (plugSource) true else sample.charging)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     Modifier

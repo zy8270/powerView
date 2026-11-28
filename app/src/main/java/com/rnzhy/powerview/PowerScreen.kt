@@ -304,6 +304,7 @@ fun PowerScreen(
                                 metrics = chartMetrics,
                                 metricCandidates = Metric.Togglable.filter { it in supported },
                                 energyLabels = if (activePlug == null) "充入" to "放电" else "用电" to "待机",
+                                plugSource = activePlug != null,
                                 panOffsetMs = panOffsetMs,
                                 onPan = { delta ->
                                     panOffsetMs = (panOffsetMs + delta).coerceIn(0L, maxPanMs)
@@ -602,6 +603,7 @@ private fun ChartCard(
     metrics: Set<Metric>,
     metricCandidates: List<Metric>,
     energyLabels: Pair<String, String>,
+    plugSource: Boolean,
     panOffsetMs: Long,
     onPan: (Long) -> Unit,
 ) {
@@ -651,6 +653,7 @@ private fun ChartCard(
                     metrics = metrics,
                     onPan = onPan,
                     modifier = Modifier.fillMaxWidth(),
+                    plugSource = plugSource,
                 )
             }
             Spacer(Modifier.height(10.dp))

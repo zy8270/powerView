@@ -73,6 +73,9 @@ object PlugManager {
     /** LAN 连续失败计数（降级云端用）。 */
     private val lanFailures = HashMap<String, Int>()
 
+    /** 各插座最近一次读到的开关状态：瞬时读丢时沿用，避免开关位抖动把曲线分段变红。 */
+    private val lastSwitch = HashMap<String, Boolean>()
+
     fun init(context: Context) {
         if (appContext != null) return
         appContext = context.applicationContext
@@ -196,12 +199,16 @@ object PlugManager {
         val rawVoltage = if (hasVoltage) raw(profile.voltageSiid, profile.voltagePiid) else -1
         val rawCurrent = if (hasCurrent) raw(profile.electricCurrentSiid, profile.electricCurrentPiid) else -1
         val rawTemp = raw(profile.temperatureSiid, profile.temperaturePiid)
-        // 开关是 bool 属性，但不少固件/云通道返回 0/1 整数，两种都要认
-        val switchOn = when (val v = values[profile.switchSiid to profile.switchPiid]) {
+        // 开关是 bool 属性，但不少固件/云通道返回 0/1 整数，两种都要认。
+        // 瞬时读丢时沿用上一次的已知状态（开关状态变化本来就低频，下次成功
+        // 读取自然刷新），否则开关位抖动会把功率曲线切成一段红一段蓝
+        val switchRead = when (val v = values[profile.switchSiid to profile.switchPiid]) {
             is Boolean -> v
             is Number -> v.toInt() != 0
             else -> null
         }
+        val switchOn = switchRead ?: lastSwitch[device.did]
+        if (switchRead != null) lastSwitch[device.did] = switchRead
 
         val scale = resolveScale(device.did, rawVoltage, rawCurrent, rawPower, profile)
         // 功率可能是小数（cuco v3 是 float 瓦特），别在取整时丢掉
