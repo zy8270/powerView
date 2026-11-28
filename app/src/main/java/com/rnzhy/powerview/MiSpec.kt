@@ -39,9 +39,16 @@ data class PlugProfile(
     val hasMetering: Boolean
         get() = powerPiid > 0 || voltagePiid > 0 || electricCurrentPiid > 0
 
-    /** 采集一次所需的全部 siid/piid 对，供批量 get_properties 使用。 */
+    /**
+     * 采集一次所需的全部 siid/piid 对，供批量 get_properties 使用。
+     *
+     * **必须包含开关属性**：漏掉它的话采样永远读不到开关状态，界面上开关会
+     * 一直显示"关"，点了也只是乐观更新闪一下就被下一次采样重置——表现为
+     * "能开不能关"（一直显示关，再点发的仍是开指令）。
+     */
     val propRefs: List<Pair<Int, Int>>
         get() = buildList {
+            if (switchPiid > 0) add(switchSiid to switchPiid)
             if (powerPiid > 0) add(powerSiid to powerPiid)
             if (voltagePiid > 0) add(voltageSiid to voltagePiid)
             if (electricCurrentPiid > 0) add(electricCurrentSiid to electricCurrentPiid)
