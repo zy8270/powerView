@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -100,6 +101,12 @@ private const val LIST_BATCH = 200
  * 够不够滚会失真，所以以展示行为准，不够就继续取原始记录。
  */
 private const val LIST_DISPLAY_BATCH = 50
+
+/**
+ * 列表表格总宽：时间 152 + 功率 66 + 电压 62 + 电流 74 + 温度 62 + 电量 56
+ * 加上行内左右各 12 的内边距。表头与数据行共用同一个宽度，横向滚动才对得齐。
+ */
+private val TABLE_WIDTH = 152.dp + 66.dp + 62.dp + 74.dp + 62.dp + 56.dp + 24.dp
 
 /** 列表展示间隔候选：1 秒（每条都展示）/ 5 秒 / 10 秒 / 30 秒 / 1 分钟。 */
 private val ListIntervals = listOf(
@@ -220,10 +227,19 @@ fun PowerScreen(
                     accountActive = accountVersion >= 0 && MiAccount.loggedIn(),
                 )
 
+                // 列表模式下不能套 verticalScroll：列表自身要占满剩余高度，
+                // 外层再可滚会让整页能上下拖动（拖动列表时偶尔带动整页）。
+                // 所以按视图模式二选一：曲线模式整页可滚，列表模式固定布局。
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .verticalScroll(rememberScrollState())
+                        .then(
+                            if (settings.viewMode == ViewMode.LIST) {
+                                Modifier
+                            } else {
+                                Modifier.verticalScroll(rememberScrollState())
+                            }
+                        )
                         .padding(horizontal = 16.dp),
                 ) {
                     StatusBar(running = running)
@@ -278,6 +294,17 @@ fun PowerScreen(
                     }
                     Spacer(Modifier.height(10.dp))
 
+                    // 列表模式要把剩余高度全给列表（不能再让外层滚动）。
+                    // weight 必须是 ColumnScope 的直接子项，所以包一层 Box；
+                    // 列表模式下 Box 同时 fillMaxSize，否则它按内容收缩、内部 weight 失效。
+                    // 曲线模式保持 wrapContent，让外层 verticalScroll 正常工作。
+                    Box(
+                        if (settings.viewMode == ViewMode.LIST) {
+                            Modifier.weight(1f).fillMaxSize()
+                        } else {
+                            Modifier
+                        }
+                    ) {
                     when (settings.viewMode) {
                         ViewMode.CHART -> {
                             // 可勾选按钮 = 数据源**支持**的指标全集（与开关状态无关，
@@ -319,7 +346,9 @@ fun PowerScreen(
                             unitMa = settings.currentUnitMa && activePlug == null,
                             intervalMs = settings.listIntervalMs,
                             plugDid = activePlug?.did,
+                            modifier = Modifier.fillMaxSize(),
                         )
+                    }
                     }
 
                     Spacer(Modifier.height(16.dp))
@@ -333,7 +362,9 @@ fun PowerScreen(
                         settings = settings,
                         recordedMinutes = chartData.spanMinutes,
                         sampleCount = chartData.totalCount,
-                        expanded = debugExpanded,
+                        // 列表模式强制折叠：展开的调试面板会吃掉大半屏，
+                        // 列表只能露出三四行（用户要的是"列表占满剩余空间"）
+                        expanded = debugExpanded && settings.viewMode != ViewMode.LIST,
                         onToggleExpanded = { debugExpanded = !debugExpanded },
                         plugDevice = activePlug,
                         plugLive = plugLive,
@@ -792,6 +823,7 @@ private fun SampleList(
     unitMa: Boolean,
     intervalMs: Long,
     plugDid: String? = null,
+    modifier: Modifier = Modifier,
 ) {
     var rows by remember { mutableStateOf(emptyList<PowerSample>()) }
     var reachedOldest by remember { mutableStateOf(false) }
@@ -891,36 +923,50 @@ private fun SampleList(
     }
 
     Card(
+        // 必须撑满外层给的高度，否则 Card 按内容高度收缩，
+        // 内部的 fillMaxHeight / weight 都失去参照（列表只剩几行）
+        modifier = modifier.fillMaxSize(),
         colors = CardDefaults.cardColors(containerColor = CodeColors.Panel),
         shape = RoundedCornerShape(10.dp),
     ) {
-        Column {
-            Column(Modifier.horizontalScroll(hScroll)) {
-                Row(
+        Column(Modifier.fillMaxHeight()) {
+            // 表头：横向滚动与列表联动（共用同一个 hScroll 状态）
+            Row(
+                Modifier
+                    .horizontalScroll(hScroll)
+                    .width(TABLE_WIDTH)
+                    .background(CodeColors.PanelAlt)
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+            ) {
+                ListHeaderCell("时间", 152.dp)
+                ListHeaderCell("功率 W", 66.dp)
+                ListHeaderCell("电压 V", 62.dp)
+                ListHeaderCell(if (unitMa) "电流 mA" else "电流 uA", 74.dp)
+                ListHeaderCell("温度 °C", 62.dp)
+                ListHeaderCell(if (plugDid != null) "开关" else "电量 %", 56.dp)
+            }
+            HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+            if (display.isEmpty()) {
+                EmptyHint("暂无记录")
+            } else {
+                // LazyColumn 不能直接套 horizontalScroll（不同轴嵌套会让它的高度
+                // 塌陷成内容高度，只剩几行）。用 Box 承担横向滚动、给列表固定列宽，
+                // 纵向高度则由 weight(1f) 吃满表头与间隔按钮之外的剩余空间。
+                Box(
                     Modifier
-                        .background(CodeColors.PanelAlt)
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                        .weight(1f)
+                        .horizontalScroll(hScroll),
                 ) {
-                    // "yyyy-MM-dd HH:mm:ss" 共 19 个等宽字符，11sp 等宽约 126dp
-                    ListHeaderCell("时间", 130.dp)
-                    ListHeaderCell("功率 W", 66.dp)
-                    ListHeaderCell("电压 V", 62.dp)
-                    ListHeaderCell(if (unitMa) "电流 mA" else "电流 uA", 74.dp)
-                    ListHeaderCell("温度 °C", 62.dp)
-                    ListHeaderCell(if (plugDid != null) "开关" else "电量 %", 56.dp)
-                }
-                HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
-                if (display.isEmpty()) {
-                    EmptyHint("暂无记录")
-                } else {
-                    // key 用时间戳（记录器保证单调唯一），实时数据插队时滚动位置不跳
-                    LazyColumn(state = listState, modifier = Modifier.heightIn(max = 380.dp)) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.width(TABLE_WIDTH),
+                ) {
                         items(display, key = { it.timestamp }) { sample ->
                             Row(
                                 Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                ListCell(fmt.format(Date(sample.timestamp)), 130.dp, CodeColors.TextDim)
+                                ListCell(fmt.format(Date(sample.timestamp)), 152.dp, CodeColors.TextDim)
                                 ListCell(
                                     String.format(Locale.US, "%.2f", sample.powerW(scale)),
                                     66.dp,
@@ -967,21 +1013,23 @@ private fun SampleList(
                             HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.4f))
                         }
                         item(key = "footer") {
+                            // 左对齐到日期列起点（与行内 horizontal padding 一致），
+                            // 居中会显得和上面的数据列错位
                             Text(
                                 text = if (reachedOldest) {
-                                    "已到最早的记录（最多保留 24 小时）"
+                                    "已到最早的记录"
                                 } else {
                                     "继续下滑加载更早的记录…"
                                 },
                                 color = CodeColors.Comment,
                                 fontSize = 9.5.sp,
-                                textAlign = TextAlign.Center,
+                                textAlign = TextAlign.Start,
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 10.dp),
+                                    .width(TABLE_WIDTH)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
                             )
                         }
-                    }
+                }
                 }
             }
             // 展示间隔：列表下方一排按钮，默认 1 秒（每条都展示）

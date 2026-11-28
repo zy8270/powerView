@@ -306,10 +306,13 @@ object PlugManager {
             } else {
                 MiAccount.setProp(did, profile.switchSiid, profile.switchPiid, on)
             }
+            // 指令没发出去才是失败
             if (!ok) return false
 
-            // 回执成功后回读真实状态（最多重试几次），读到才更新 UI
-            repeat(4) { attempt ->
+            // 指令已成功下发：之后只是"等设备状态同步"，不再视为失败。
+            // 回读真实值（最多 5 次 × 400ms），读到就用它更新 UI；读不到就沿用
+            // 指令值（下一次采样会校正）。绝不因为回读滞后就弹"指令失败"。
+            repeat(5) { attempt ->
                 val values = readProps(device, profile)
                 val read = values?.let { v ->
                     when (val raw = v[profile.switchSiid to profile.switchPiid]) {
@@ -321,11 +324,10 @@ object PlugManager {
                 if (read != null) {
                     lastSwitch[did] = read
                     _live.value[did]?.let { old -> pushLive(did, old.copy(switchOn = read)) }
-                    return read == on
+                    if (read == on) return true
                 }
-                if (attempt < 3) kotlinx.coroutines.delay(400)
+                if (attempt < 4) kotlinx.coroutines.delay(400)
             }
-            // 回读不到就按指令结果更新（下次采样会校正）
             lastSwitch[did] = on
             _live.value[did]?.let { old -> pushLive(did, old.copy(switchOn = on)) }
             return true
