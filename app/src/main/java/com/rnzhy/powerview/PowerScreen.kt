@@ -1335,8 +1335,9 @@ private fun SettingsPanel(
         // 署名置底（参考 engCamera 的设置抽屉），点击直达 GitHub 仓库主页
         HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
         Text(
-            // versionCode 运行时读取，发布日期随版本手更
-            text = "Rnzhy 2026.11.28 ${appVersionCode(context)} powerView MIT",
+            // 版本名 + versionCode 运行时读取，发布日期随版本手更
+            text = "powerView v${appVersionName(context)} (${appVersionCode(context)}) · " +
+                "Rnzhy 2026.11.29 · MIT",
             color = CodeColors.Comment,
             fontSize = 10.sp,
             fontFamily = FontFamily.Monospace,
@@ -1356,6 +1357,14 @@ private fun SettingsPanel(
                     },
                 )
                 .padding(vertical = 10.dp),
+        )
+        // 非官方声明：避免用户误以为与小米官方有关
+        Text(
+            text = "非官方项目，与小米公司无关",
+            color = CodeColors.LineNumber,
+            fontSize = 9.sp,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(16.dp))
     }
@@ -1495,6 +1504,11 @@ private fun openOverlaySettings(context: Context) {
 private fun appVersionCode(context: Context): Long = runCatching {
     context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
 }.getOrDefault(0L)
+
+/** versionName 运行时读取（如 2.0.0）。 */
+private fun appVersionName(context: Context): String = runCatching {
+    context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
+}.getOrDefault("")
 
 /** 导出：选好日期后由 [XlsxExporter] 写入下载文件夹。 */
 
