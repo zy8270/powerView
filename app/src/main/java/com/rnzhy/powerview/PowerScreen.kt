@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,6 +35,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material3.AlertDialog
@@ -51,9 +53,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -147,30 +149,53 @@ fun PowerScreen(
     var drawerOpen by remember { mutableStateOf(false) }
     var debugExpanded by remember { mutableStateOf(true) }
 
-    // 切窗口时回到实时
-    LaunchedEffect(settings.window) { panOffsetMs = 0L }
+    // ---------------- 曲线交互状态 ----------------
+    // 窗口长度本身存在 Prefs（双指缩放后是任意值）；缩放过程中先改本地状态，
+    // 手势结束才落盘，否则每帧一次 SharedPreferences 写入会明显掉帧。
+    var windowMs by remember { mutableLongStateOf(settings.windowMs) }
+    LaunchedEffect(settings.windowMs) { windowMs = settings.windowMs }
+    // 锁定 = 曲线定格（数据停在 lockAnchorMs 那一刻，手势只做读数）；
+    // 全屏 = 横屏大图。
+    var locked by remember { mutableStateOf(false) }
+    var lockAnchorMs by remember { mutableLongStateOf(0L) }
+    var fullscreen by remember { mutableStateOf(false) }
+    // 每次用户操作（拖动/缩放）自增，用来重启"自动回到实时"的倒计时
+    var interactionTick by remember { mutableIntStateOf(0) }
 
-    // 拖动后 3 秒没有继续拖动就回弹到实时
-    LaunchedEffect(panOffsetMs) {
-        if (panOffsetMs > 0) {
-            delay(3_000)
-            panOffsetMs = 0L
-        }
+    /**
+     * 停摆后自动回到实时。
+     *
+     * 规则（用户要求）：
+     * - 未锁定：左右滑动松手后开始计时，超时无操作就回实时；
+     * - 锁定：曲线定格且**不计时**（一直停在你锁定的那一刻）；
+     * - 解锁后重新开始计时，超时无操作才回实时；
+     * - 设置里可以选 1 / 3 / 5 / 10 分钟，或「不自动恢复」。
+     */
+    LaunchedEffect(locked, panOffsetMs, interactionTick, settings.autoRestore) {
+        if (settings.autoRestore == AutoRestore.NEVER) return@LaunchedEffect
+        // 锁定中定格不计时；已经在实时就没什么可恢复的
+        if (locked || panOffsetMs <= 0L) return@LaunchedEffect
+        delay(settings.autoRestore.minutes * 60_000L)
+        panOffsetMs = 0L
     }
 
     val chartData by produceState(
         initialValue = ChartData(emptyList(), 0, 0, ChartEnergy(0.0, 0.0)),
-        settings.window,
+        windowMs,
         panOffsetMs,
         recorderVersion,
         plugVersion,
         activePlug?.did,
+        locked,
+        lockAnchorMs,
     ) {
-        val now = System.currentTimeMillis()
-        val windowMs = settings.window.millis
+        // 锁定时"现在"停在锁定那一刻，曲线不再往前走
+        val now = if (locked) lockAnchorMs else System.currentTimeMillis()
         val end = now - panOffsetMs
         val start = end - windowMs
-        val live = panOffsetMs == 0L
+        // 锁定后不能走 query()（那个会一直取到记录末尾，曲线还是会往前爬），
+        // 必须用带右端点的 queryRange 把窗口真正钉死。
+        val live = panOffsetMs == 0L && !locked
         val plug = activePlug
         val samples: List<PowerSample>
         val rawEnergy: ChartEnergy
@@ -202,8 +227,63 @@ fun PowerScreen(
         value = ChartData(samples, spanMinutes, totalCount, rawEnergy)
     }
 
-    val maxPanMs = remember(chartData.spanMinutes, settings.window) {
-        (chartData.spanMinutes * 60_000L - settings.window.millis).coerceAtLeast(0L)
+    val maxPanMs = remember(chartData.spanMinutes, windowMs) {
+        (chartData.spanMinutes * 60_000L - windowMs).coerceAtLeast(0L)
+    }
+
+    // 曲线底部提示：把"多久回到实时"直接写出来，用户不用猜
+    val chartHint = when {
+        settings.autoRestore == AutoRestore.NEVER -> "← 拖动查看历史 · 双指缩放 →"
+        panOffsetMs > 0L -> "${settings.autoRestore.minutes} 分钟无操作回到实时"
+        else -> "← 拖动查看历史 · 双指缩放 →"
+    }
+
+    fun toggleLock() {
+        if (locked) {
+            // 解锁：曲线先停在锁定时的那个时段，再由自动恢复计时决定多久之后回到实时
+            // ——用户要的是"解锁后 N 分钟无操作才恢复"，不是一解锁就跳回最新。
+            // 偏移量 = 锁定前就在看的偏移 + 锁定了多久：锁定时可能正在翻历史，
+            // 只加"锁定期间流逝的时间"才不会让画面突然往前跳一段。
+            locked = false
+            panOffsetMs = (panOffsetMs + (System.currentTimeMillis() - lockAnchorMs))
+                .coerceIn(0L, maxPanMs)
+        } else {
+            // 上锁：记住此刻的墙钟时间，数据查询以它为终点 => 曲线真正定格
+            lockAnchorMs = System.currentTimeMillis()
+            locked = true
+        }
+        interactionTick++
+    }
+
+    /** 曲线手势统一入口：拖动平移、双指缩放。锁定时图表根本不会抛手势。 */
+    fun onChartGesture(gesture: ChartGesture) {
+        interactionTick++
+        when (gesture) {
+            is ChartGesture.Pan -> {
+                panOffsetMs = (panOffsetMs + gesture.deltaMs).coerceIn(0L, maxPanMs)
+            }
+
+            is ChartGesture.Zoom -> {
+                val next = gesture.windowMs.coerceIn(Prefs.MIN_WINDOW_MS, Prefs.MAX_WINDOW_MS)
+                if (next == windowMs) return
+                // 缩放只改内存状态（每帧落盘会掉帧），落盘交给下面的防抖
+                windowMs = next
+                // 以窗口中心为锚点：窗口缩短 Δ 时终点前移 Δ/2，抵消后画面中心不动。
+                // 本来就是实时（panOffset=0）时保持贴右跟随，缩放不该把视图甩进历史。
+                if (panOffsetMs > 0L) {
+                    val nextMax = (chartData.spanMinutes * 60_000L - next).coerceAtLeast(0L)
+                    panOffsetMs = (panOffsetMs + gesture.anchorShiftMs).coerceIn(0L, nextMax)
+                }
+            }
+        }
+    }
+
+    // 缩放结束后 400ms 才把最终长度写盘
+    LaunchedEffect(windowMs) {
+        if (windowMs != settings.windowMs) {
+            delay(400)
+            Prefs.setWindowMs(windowMs)
+        }
     }
 
     Box(modifier.fillMaxSize().background(CodeColors.Background)) {
@@ -327,16 +407,22 @@ fun PowerScreen(
                             }
                             ChartCard(
                                 data = chartData,
-                                settings = settings,
+                                windowMs = windowMs,
                                 scale = if (activePlug == null) scale else DisplayScale.Identity,
                                 metrics = chartMetrics,
                                 metricCandidates = Metric.Togglable.filter { it in supported },
                                 energyLabels = if (activePlug == null) "充入" to "放电" else "用电" to "待机",
                                 plugSource = activePlug != null,
                                 panOffsetMs = panOffsetMs,
-                                onPan = { delta ->
-                                    panOffsetMs = (panOffsetMs + delta).coerceIn(0L, maxPanMs)
+                                locked = locked,
+                                onToggleLock = { toggleLock() },
+                                onFullscreen = { fullscreen = true },
+                                onWindowSelect = { ms ->
+                                    windowMs = ms.coerceIn(Prefs.MIN_WINDOW_MS, Prefs.MAX_WINDOW_MS)
+                                    interactionTick++
                                 },
+                                onGesture = { onChartGesture(it) },
+                                hint = chartHint,
                             )
                         }
 
@@ -373,6 +459,184 @@ fun PowerScreen(
                             .padding(horizontal = 12.dp)
                             .navigationBarsPadding()
                             .padding(bottom = 8.dp),
+                    )
+                }
+            }
+        }
+
+        // ---------------- 横屏全屏曲线 ----------------
+        // 盖在整个主界面之上（含抽屉遮罩），进出用淡入淡出
+        AnimatedVisibility(
+            visible = fullscreen,
+            enter = fadeIn(),
+            exit = fadeOut(),
+        ) {
+            ChartFullscreen(
+                data = chartData,
+                windowMs = windowMs,
+                scale = if (activePlug == null) scale else DisplayScale.Identity,
+                metrics = if (activePlug == null) settings.metrics else {
+                    settings.metrics intersect buildSet {
+                        val profile = plugProfiles[activePlug.did]
+                        if ((profile?.voltagePiid ?: 0) > 0) add(Metric.VOLTAGE)
+                        if ((profile?.electricCurrentPiid ?: 0) > 0) add(Metric.CURRENT)
+                        if ((profile?.temperaturePiid ?: 0) > 0) add(Metric.TEMPERATURE)
+                    }
+                },
+                energyLabels = if (activePlug == null) "充入" to "放电" else "用电" to "待机",
+                plugSource = activePlug != null,
+                panOffsetMs = panOffsetMs,
+                locked = locked,
+                onToggleLock = { toggleLock() },
+                onExit = { fullscreen = false },
+                onWindowSelect = { ms ->
+                    windowMs = ms.coerceIn(Prefs.MIN_WINDOW_MS, Prefs.MAX_WINDOW_MS)
+                    interactionTick++
+                },
+                onGesture = { onChartGesture(it) },
+                hint = chartHint,
+            )
+        }
+    }
+}
+
+/**
+ * 横屏全屏曲线页。
+ *
+ * 布局按用户要求：
+ * - 右上角返回 v 标（系统返回键同样退出）；
+ * - 右侧纵向排列三个按钮：时间（横屏只显示图标）/ 锁定 / 全屏（高亮，点击退出）；
+ * - 右下角是全屏按钮，符合播放器直觉。
+ *
+ * 进入时请求横屏（ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE），退出恢复竖屏。
+ */
+@Composable
+private fun ChartFullscreen(
+    data: ChartData,
+    windowMs: Long,
+    scale: DisplayScale,
+    metrics: Set<Metric>,
+    energyLabels: Pair<String, String>,
+    plugSource: Boolean,
+    panOffsetMs: Long,
+    locked: Boolean,
+    onToggleLock: () -> Unit,
+    onExit: () -> Unit,
+    onWindowSelect: (Long) -> Unit,
+    onGesture: (ChartGesture) -> Unit,
+    hint: String,
+) {
+    val context = LocalContext.current
+    val activity = context as? android.app.Activity
+    val view = androidx.compose.ui.platform.LocalView.current
+
+    // 进入横屏 + 隐藏系统栏；退出恢复原朝向与系统栏。
+    // Activity 的 configChanges 已声明 orientation|screenSize，旋转不会重建 Activity。
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        val original = activity?.requestedOrientation
+        runCatching {
+            activity?.requestedOrientation =
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        val controller = activity?.window?.let {
+            androidx.core.view.WindowCompat.getInsetsController(it, view)
+        }
+        controller?.systemBarsBehavior =
+            androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller?.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            controller?.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            runCatching {
+                activity?.requestedOrientation =
+                    original ?: android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+        }
+    }
+
+    // 系统返回键 = 退出全屏
+    androidx.activity.compose.BackHandler(enabled = true) { onExit() }
+
+    val energy = remember(data.rawEnergy, scale) {
+        ChartEnergy(
+            chargedWh = data.rawEnergy.chargedWh * scale.powerFactor,
+            dischargedWh = data.rawEnergy.dischargedWh * scale.powerFactor,
+        )
+    }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(CodeColors.Background)
+            // 全屏页自己吃掉所有触摸，避免透传到下面的主界面
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = {},
+            ),
+    ) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(start = 10.dp, top = 6.dp, end = 10.dp, bottom = 8.dp),
+        ) {
+            // 顶部行：能量统计 + 右上角返回 v 标
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "${energyLabels.first}${formatEnergy(energy.chargedWh)} " +
+                        "${energyLabels.second}${formatEnergy(energy.dischargedWh)}",
+                    color = CodeColors.TextDim,
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Spacer(Modifier.weight(1f))
+                BackChevronButton(onClick = onExit)
+            }
+            Spacer(Modifier.height(4.dp))
+
+            Row(Modifier.weight(1f)) {
+                // 曲线本体占满左侧，高度按可用空间铺开
+                Box(Modifier.weight(1f).fillMaxHeight()) {
+                    if (data.samples.isEmpty()) {
+                        EmptyHint("暂无数据")
+                    } else {
+                        PowerChart(
+                            samples = data.samples,
+                            windowMs = windowMs,
+                            panOffsetMs = panOffsetMs,
+                            scale = scale,
+                            metrics = metrics,
+                            locked = locked,
+                            plotHeight = null,
+                            onGesture = onGesture,
+                            modifier = Modifier.fillMaxSize(),
+                            plugSource = plugSource,
+                            hint = hint,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                // 右侧竖排：右上角是时间（图标），右下角是锁定 + 全屏（全屏高亮）。
+                // 全屏按钮放最底下符合播放器的直觉。
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    WindowPickerButton(
+                        windowMs = windowMs,
+                        onSelect = onWindowSelect,
+                        iconOnly = true,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    LockButton(locked = locked, onToggle = onToggleLock)
+                    FullscreenButton(
+                        fullscreen = true,
+                        onToggle = onExit,
+                        iconSize = 18.dp,
                     )
                 }
             }
@@ -670,14 +934,19 @@ private fun SegmentedToggle(
 @Composable
 private fun ChartCard(
     data: ChartData,
-    settings: AppSettings,
+    windowMs: Long,
     scale: DisplayScale,
     metrics: Set<Metric>,
     metricCandidates: List<Metric>,
     energyLabels: Pair<String, String>,
     plugSource: Boolean,
     panOffsetMs: Long,
-    onPan: (Long) -> Unit,
+    locked: Boolean,
+    onToggleLock: () -> Unit,
+    onFullscreen: () -> Unit,
+    onWindowSelect: (Long) -> Unit,
+    onGesture: (ChartGesture) -> Unit,
+    hint: String,
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = CodeColors.Panel),
@@ -693,39 +962,44 @@ private fun ChartCard(
                 )
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "最近 ${settings.window.label}",
-                    color = CodeColors.Text,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
+                // 左：时间窗口选择器（折叠展开，像选设备一样）
+                WindowPickerButton(
+                    windowMs = windowMs,
+                    onSelect = onWindowSelect,
                 )
                 Spacer(Modifier.weight(1f))
-                // 紧凑格式：充入0.1Wh 放电0.0mWh——数字与单位之间不加空格才放得下
-                Text(
-                    text = "${energyLabels.first}${formatEnergy(energy.chargedWh)} " +
-                        "${energyLabels.second}${formatEnergy(energy.dischargedWh)}",
-                    color = CodeColors.TextDim,
-                    fontSize = 9.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    softWrap = false,
-                    textAlign = TextAlign.End,
-                )
+                LockButton(locked = locked, onToggle = onToggleLock)
+                Spacer(Modifier.width(4.dp))
+                FullscreenButton(fullscreen = false, onToggle = onFullscreen)
             }
+            // 能量统计单独一行：挤在按钮那一行时，设备名长一点就被压成 "…"
+            Spacer(Modifier.height(6.dp))
+            // 紧凑格式：充入0.1Wh 放电0.0mWh——数字与单位之间不加空格才放得下
+            Text(
+                text = "${energyLabels.first}${formatEnergy(energy.chargedWh)} " +
+                    "${energyLabels.second}${formatEnergy(energy.dischargedWh)}",
+                color = CodeColors.TextDim,
+                fontSize = 9.5.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false,
+                textAlign = TextAlign.Start,
+            )
             Spacer(Modifier.height(10.dp))
             if (data.samples.isEmpty()) {
                 EmptyHint("暂无数据，登录小米账号并添加插座后开始记录")
             } else {
                 PowerChart(
                     samples = data.samples,
-                    windowMs = settings.window.millis,
+                    windowMs = windowMs,
                     panOffsetMs = panOffsetMs,
                     scale = scale,
                     metrics = metrics,
-                    onPan = onPan,
+                    locked = locked,
+                    onGesture = onGesture,
                     modifier = Modifier.fillMaxWidth(),
                     plugSource = plugSource,
+                    hint = hint,
                 )
             }
             Spacer(Modifier.height(10.dp))
@@ -736,12 +1010,6 @@ private fun ChartCard(
                 current = data.samples.lastOrNull(),
                 scale = scale,
                 onToggle = { Prefs.toggleMetric(it) },
-            )
-            Spacer(Modifier.height(6.dp))
-            // 曲线长度：从设置搬到这里，和指标放在一起
-            WindowSelector(
-                selected = settings.window,
-                onSelect = { Prefs.setWindow(it) },
             )
         }
     }
@@ -756,37 +1024,6 @@ private fun EmptyHint(text: String) {
         contentAlignment = Alignment.Center,
     ) {
         Text(text = text, color = CodeColors.TextDim, fontSize = 12.sp)
-    }
-}
-
-/** 曲线展示长度选择：两排芯片，单行不换行。 */
-@Composable
-private fun WindowSelector(
-    selected: ChartWindow,
-    onSelect: (ChartWindow) -> Unit,
-) {
-    Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            ChartWindow.entries.take(5).forEach { w ->
-                WindowChip(
-                    label = w.shortLabel,
-                    selected = w == selected,
-                    onClick = { onSelect(w) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-        Spacer(Modifier.height(4.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            ChartWindow.entries.drop(5).forEach { w ->
-                WindowChip(
-                    label = w.shortLabel,
-                    selected = w == selected,
-                    onClick = { onSelect(w) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
     }
 }
 
@@ -1096,6 +1333,7 @@ private fun SettingsPanel(
     var showMaHint by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var showDatePicker by remember { mutableStateOf(false) }
+    var showAutoRestorePicker by remember { mutableStateOf(false) }
     var permissionDialog by remember { mutableStateOf<OverlayPermissionCase?>(null) }
 
     // 数据导出：导出中置位后按钮文字变「导出中…」；旧系统需要存储权限
@@ -1263,6 +1501,17 @@ private fun SettingsPanel(
                     }
                 }
                 HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+                // 曲线停摆（锁定 / 拖动历史）后自动回到实时的时长
+                ActionRow(
+                    title = "曲线自动恢复",
+                    subtitle = if (settings.autoRestore == AutoRestore.NEVER) {
+                        "不自动恢复：一直停在你查看的时段"
+                    } else {
+                        "锁定或拖动后 ${settings.autoRestore.minutes} 分钟无操作回到实时"
+                    },
+                    actionText = settings.autoRestore.label,
+                    onClick = { showAutoRestorePicker = true },
+                )
             }
         }
 
@@ -1379,6 +1628,61 @@ private fun SettingsPanel(
             },
             confirmButton = {
                 TextButton(onClick = { showMaHint = false }) { Text("知道了") }
+            },
+        )
+    }
+
+    if (showAutoRestorePicker) {
+        AlertDialog(
+            onDismissRequest = { showAutoRestorePicker = false },
+            containerColor = CodeColors.PanelAlt,
+            title = { Text("曲线自动恢复") },
+            text = {
+                Column {
+                    Text(
+                        "锁定或拖动查看历史后，超过所选时长没有操作就自动回到实时曲线。" +
+                            "锁定期间曲线定格、不计时，解锁后才重新开始计时。",
+                        fontSize = 12.sp,
+                        color = CodeColors.TextDim,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    AutoRestore.entries.forEach { mode ->
+                        val selected = mode == settings.autoRestore
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(
+                                    if (selected) CodeColors.Accent.copy(alpha = 0.18f)
+                                    else Color.Transparent
+                                )
+                                .clickable(
+                                    indication = null,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    onClick = {
+                                        Prefs.setAutoRestore(mode)
+                                        showAutoRestorePicker = false
+                                    },
+                                )
+                                .padding(horizontal = 8.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = mode.label,
+                                color = if (selected) CodeColors.Accent else CodeColors.Text,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                            )
+                            Spacer(Modifier.weight(1f))
+                            if (selected) {
+                                Text("✓", color = CodeColors.Accent, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAutoRestorePicker = false }) { Text("关闭") }
             },
         )
     }

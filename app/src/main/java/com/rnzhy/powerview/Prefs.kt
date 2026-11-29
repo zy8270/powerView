@@ -24,6 +24,37 @@ enum class ChartWindow(val minutes: Int) {
     }
 }
 
+/**
+ * 曲线窗口长度的短标签，双指缩放后可以是任意值（不再是预设档）。
+ * 例：45s / 8m / 1h / 1h30m / 24h。
+ */
+fun formatWindowLabel(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(1L)
+    if (totalSec < 60L) return "${totalSec}s"
+    val totalMin = totalSec / 60L
+    if (totalMin < 60L) return "${totalMin}m"
+    val h = totalMin / 60L
+    val m = totalMin % 60L
+    return if (m == 0L) "${h}h" else "${h}h${m}m"
+}
+
+/** 曲线停摆（锁定 / 拖动历史）后自动回到实时的等待时长选项；0 = 不自动恢复。 */
+enum class AutoRestore(val minutes: Int, val label: String) {
+    MIN1(1, "1 分钟"),
+    MIN3(3, "3 分钟"),
+    MIN5(5, "5 分钟"),
+    MIN10(10, "10 分钟"),
+    NEVER(0, "不自动恢复"),
+    ;
+
+    companion object {
+        val Default = MIN3
+
+        fun fromMinutes(minutes: Int): AutoRestore =
+            entries.firstOrNull { it.minutes == minutes } ?: Default
+    }
+}
+
 enum class ViewMode { CHART, LIST }
 
 /**
@@ -94,7 +125,13 @@ data class AppSettings(
     /** 悬浮窗位置，按可用宽高比例保存，旋转后仍能贴边。 */
     val overlayXFraction: Float = 0.82f,
     val overlayYFraction: Float = 0.16f,
-    val window: ChartWindow = ChartWindow.M5,
+    /**
+     * 曲线窗口长度（毫秒）。双指缩放后可以是任意值，不再受预设档约束；
+     * 预设档 [ChartWindow] 只作为选择器里的快捷入口。
+     */
+    val windowMs: Long = ChartWindow.M5.millis,
+    /** 曲线停摆后自动回到实时的等待时长。 */
+    val autoRestore: AutoRestore = AutoRestore.Default,
     val viewMode: ViewMode = ViewMode.CHART,
     /** 曲线上勾选的指标。 */
     val metrics: Set<Metric> = Metric.Default,
@@ -117,6 +154,10 @@ data class AppSettings(
  * 全局设置。用 StateFlow 暴露，Service 与 UI 共用同一份，避免各自读盘、各自轮询。
  */
 object Prefs {
+    /** 双指缩放的窗口长度上下限：最短 30 秒，最长 24 小时（= 记录保留上限）。 */
+    const val MIN_WINDOW_MS = 30_000L
+    const val MAX_WINDOW_MS = 24 * 60 * 60_000L
+
     private const val NAME = "powerview_prefs"
     private const val KEY_DUAL_CELL = "dual_cell"
     private const val KEY_UNIT_MA = "current_unit_ma"
@@ -125,6 +166,8 @@ object Prefs {
     private const val KEY_OVERLAY_X = "overlay_x"
     private const val KEY_OVERLAY_Y = "overlay_y"
     private const val KEY_WINDOW = "chart_window_minutes"
+    private const val KEY_WINDOW_MS = "chart_window_ms"
+    private const val KEY_AUTO_RESTORE = "auto_restore_minutes"
     private const val KEY_VIEW = "view_mode"
     private const val KEY_METRICS = "chart_metrics"
     private const val KEY_KEEP_ALIVE = "keep_alive"
@@ -175,7 +218,14 @@ object Prefs {
         )
     }
 
-    fun setWindow(window: ChartWindow) = update { it.copy(window = window) }
+    fun setWindow(window: ChartWindow) = update { it.copy(windowMs = window.millis) }
+
+    /** 双指缩放后的任意窗口长度，夹在 [MIN_WINDOW_MS] ~ [MAX_WINDOW_MS]。 */
+    fun setWindowMs(ms: Long, persist: Boolean = true) = update(persist) {
+        it.copy(windowMs = ms.coerceIn(MIN_WINDOW_MS, MAX_WINDOW_MS))
+    }
+
+    fun setAutoRestore(mode: AutoRestore) = update { it.copy(autoRestore = mode) }
 
     fun setViewMode(mode: ViewMode) = update { it.copy(viewMode = mode) }
 
@@ -200,17 +250,22 @@ object Prefs {
     /** 切换曲线数据源（"" = 本机电池）。 */
     fun setMiActiveDid(did: String) = update { it.copy(miActiveDid = did) }
 
-    private fun update(transform: (AppSettings) -> AppSettings) {
+    private fun update(persist: Boolean = true, transform: (AppSettings) -> AppSettings) {
         val next = transform(_settings.value)
         if (next == _settings.value) return
         _settings.value = next
+        if (!persist) return
         prefs().edit {
             putBoolean(KEY_DUAL_CELL, next.dualCell)
             putBoolean(KEY_UNIT_MA, next.currentUnitMa)
             putBoolean(KEY_OVERLAY, next.overlayEnabled)
             putFloat(KEY_OVERLAY_X, next.overlayXFraction)
             putFloat(KEY_OVERLAY_Y, next.overlayYFraction)
-            putInt(KEY_WINDOW, next.window.minutes)
+            putInt(KEY_WINDOW, ChartWindow.entries.minByOrNull {
+                kotlin.math.abs(it.millis - next.windowMs)
+            }?.minutes ?: ChartWindow.M5.minutes)
+            putLong(KEY_WINDOW_MS, next.windowMs)
+            putInt(KEY_AUTO_RESTORE, next.autoRestore.minutes)
             putString(KEY_VIEW, next.viewMode.name)
             putStringSet(KEY_METRICS, next.metrics.map { it.name }.toSet())
             putBoolean(KEY_KEEP_ALIVE, next.keepAlive)
@@ -236,13 +291,21 @@ object Prefs {
         } else {
             stored
         }
+        // 旧版本只存了预设档（分钟），首次升级时用它当初始值
+        val legacyWindowMs = ChartWindow.fromMinutes(
+            p.getInt(KEY_WINDOW, ChartWindow.M5.minutes)
+        ).millis
         return AppSettings(
             dualCell = p.getBoolean(KEY_DUAL_CELL, false),
             currentUnitMa = p.getBoolean(KEY_UNIT_MA, false),
             overlayEnabled = p.getBoolean(KEY_OVERLAY, false),
             overlayXFraction = p.getFloat(KEY_OVERLAY_X, 0.82f),
             overlayYFraction = p.getFloat(KEY_OVERLAY_Y, 0.16f),
-            window = ChartWindow.fromMinutes(p.getInt(KEY_WINDOW, ChartWindow.M5.minutes)),
+            windowMs = p.getLong(KEY_WINDOW_MS, legacyWindowMs)
+                .coerceIn(MIN_WINDOW_MS, MAX_WINDOW_MS),
+            autoRestore = AutoRestore.fromMinutes(
+                p.getInt(KEY_AUTO_RESTORE, AutoRestore.Default.minutes)
+            ),
             viewMode = p.getString(KEY_VIEW, null)
                 ?.let { name -> ViewMode.entries.firstOrNull { it.name == name } }
                 ?: ViewMode.CHART,

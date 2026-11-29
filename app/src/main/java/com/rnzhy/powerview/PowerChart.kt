@@ -4,14 +4,15 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -49,7 +50,6 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rnzhy.powerview.ui.theme.CodeColors
-import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -79,16 +79,28 @@ fun formatEnergy(wh: Double): String =
         String.format(Locale.US, "%.1fWh", wh)
     }
 
-/** 单击气泡的状态：被点中的样本 + 点击坐标。 */
-private class BubbleState(val sample: PowerSample, val tapX: Float, val tapY: Float)
+/** 气泡状态：被点中的样本 + 该样本在绘图区里的实际坐标（虚线十字从这里画）。 */
+private class BubbleState(val sample: PowerSample, val markerX: Float, val markerY: Float)
 
+/** 未锁定单击弹出的气泡多久自动消失（锁定态的读数气泡不消失）。 */
 private const val BUBBLE_TIMEOUT_MS = 5_000L
+
+/** 曲线的一次手势操作，交给外部改状态（内部不持有 panOffset / windowMs）。 */
+sealed interface ChartGesture {
+    /** 单指横向拖动：改变"往回看"的偏移量（毫秒）。正数 = 看更早的数据。 */
+    data class Pan(val deltaMs: Long) : ChartGesture
+
+    /** 双指缩放：新的窗口长度（毫秒），[anchorShiftMs] 是缩放锚点带来的偏移修正。 */
+    data class Zoom(val windowMs: Long, val anchorShiftMs: Long) : ChartGesture
+}
 
 /**
  * 多指标曲线。
  *
- * 支持左右拖动切换时间段：[panOffsetMs] 表示窗口相对"最新时刻"往回偏移的毫秒数，
- * 0 表示跟随实时数据。拖动结束后由外部决定是否回弹。
+ * 手势全部在内部识别，再通过 [onGesture] / [onInspect] 抛给外部改状态：
+ * - 未锁定：单指左右拖动平移窗口，双指捏合缩放窗口长度；
+ * - 已锁定（[locked]）：曲线完全静止，单指滑动只做"读数"——气泡跟随手指，
+ *   并画出细虚线十字标出取的是哪个点；松手后气泡保留（外部计时决定何时消失）。
  *
  * 传入的 [samples] 是**原始值**，所有电压/电流/功率都按 [scale] 在绘制时换算，
  * 因此切换 mA / 双电芯开关只会整体等比缩放，不会污染历史数据。
@@ -105,30 +117,48 @@ fun PowerChart(
     panOffsetMs: Long,
     scale: DisplayScale,
     metrics: Set<Metric>,
-    onPan: (Long) -> Unit,
     modifier: Modifier = Modifier,
     /** 插座数据源：只有输出状态，功率曲线恒蓝，不按开关状态分段变红。 */
     plugSource: Boolean = false,
+    /** 锁定后曲线定格，手势只做读数。 */
+    locked: Boolean = false,
+    /** 全屏时把绘图区高度放大；null = 撑满外层给的约束（全屏页用）。 */
+    plotHeight: androidx.compose.ui.unit.Dp? = 176.dp,
+    onGesture: (ChartGesture) -> Unit = {},
+    /** 手指在曲线上移动（或单击）时上报取到的样本；null = 读数结束。 */
+    onInspect: (PowerSample?) -> Unit = {},
+    /** 底部中间的提示文案（由外部按"自动恢复"设置生成）。 */
+    hint: String = "← 拖动查看历史 · 双指缩放 →",
 ) {
     val latestSample by rememberUpdatedState(samples.lastOrNull())
-    // pointerInput 只在 windowMs 变化时重建，必须用 rememberUpdatedState 拿最新的回调，
-    // 否则拖动会一直基于首次组合时的 panOffset 计算，手感会"卡住"。
-    val currentOnPan by rememberUpdatedState(onPan)
-    var dragAccum by remember { mutableStateOf(0f) }
+    val currentOnGesture by rememberUpdatedState(onGesture)
+    val currentOnInspect by rememberUpdatedState(onInspect)
+    // 手势检测器不能把 samples 当 key（实时模式每秒重建），一律用 rememberUpdatedState
+    val tapSamples by rememberUpdatedState(samples)
+    val currentLocked by rememberUpdatedState(locked)
+    val currentWindowMs by rememberUpdatedState(windowMs)
 
-    // 单击曲线：在点击位置上方弹一个数值气泡，5 秒后自动消失
+    // 读数气泡：坐标是样本在绘图区里的真实位置，虚线十字从这里画出去
     var bubble by remember { mutableStateOf<BubbleState?>(null) }
     // 绘图区尺寸：气泡横向夹取要用
     var plotSize by remember { mutableStateOf(IntSize.Zero) }
-    LaunchedEffect(bubble) {
+
+    // 未锁定时单击弹出的气泡 5 秒后自动消失；锁定态的气泡一直留着（读数用），
+    // 直到用户解锁或重新点别的点。
+    LaunchedEffect(bubble, locked) {
         val current = bubble ?: return@LaunchedEffect
-        delay(BUBBLE_TIMEOUT_MS)
+        if (locked) return@LaunchedEffect
+        kotlinx.coroutines.delay(BUBBLE_TIMEOUT_MS)
         if (bubble === current) bubble = null
     }
 
-    // 单击取最近样本用的快照；不能拿 samples 当 pointerInput 的 key，
-    // 否则实时模式下每秒都会重建手势检测器
-    val tapSamples by rememberUpdatedState(samples)
+    // 锁定状态变化时清掉残留气泡（解锁后不该还挂着定格气泡）
+    LaunchedEffect(locked) {
+        if (!locked) {
+            bubble = null
+            currentOnInspect(null)
+        }
+    }
 
     // 画哪些曲线：功率常驻 + 勾选的指标
     val ordered = remember(metrics) {
@@ -148,8 +178,51 @@ fun PowerChart(
     val timeFormatDay = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
     val dayKeyFormat = remember { SimpleDateFormat("yyyyMMdd", Locale.getDefault()) }
 
+    // 手势 lambda 不会随组合重建（pointerInput(Unit)），所以轴区间、缩放系数、
+    // 绘图高度都必须走 rememberUpdatedState 读最新值，否则缩放后十字会画到旧轴上。
+    val axisMinLive by rememberUpdatedState(axisMin)
+    val axisMaxLive by rememberUpdatedState(axisMax)
+    val scaleLive by rememberUpdatedState(scale)
+
+    /**
+     * 把绘图区 x 坐标换算成样本：先按时间线性插值出目标时刻，再取最近的一条。
+     * 气泡位置用**样本自己的时间**反算 x（而不是直接用手指 x），
+     * 这样虚线十字精确落在曲线上那个点上，读数不会"飘"。
+     */
+    fun sampleAtX(x: Float, width: Float): Pair<PowerSample, Float>? {
+        val list = tapSamples
+        if (list.size < 2 || width <= 0f) return null
+        val start = list.first().timestamp
+        val end = list.last().timestamp
+        val tapped = start + ((x / width).coerceIn(0f, 1f) * (end - start)).toLong()
+        var nearest = list.first()
+        var bestGap = Long.MAX_VALUE
+        for (s in list) {
+            val gap = abs(s.timestamp - tapped)
+            if (gap < bestGap) {
+                bestGap = gap
+                nearest = s
+            }
+        }
+        val span = (end - start).coerceAtLeast(1L)
+        val sx = ((nearest.timestamp - start).toFloat() / span * width).coerceIn(0f, width)
+        return nearest to sx
+    }
+
     Column(modifier) {
-        Row {
+        // 绘图区高度：给定 dp 就固定（首页），null 则撑满外层剩余空间（全屏）。
+        // 用 BoxWithConstraints 量出实际高度给左侧刻度和 Canvas 共用，
+        // 否则全屏下刻度位置和曲线对不上。
+        androidx.compose.foundation.layout.BoxWithConstraints(
+            Modifier
+                .fillMaxWidth()
+                .then(
+                    if (plotHeight != null) Modifier.height(plotHeight)
+                    else Modifier.weight(1f)
+                ),
+        ) {
+            val resolvedHeight = plotHeight ?: maxHeight
+            Row(Modifier.fillMaxSize()) {
             // 左侧 Y 轴刻度：每个刻度按自己的数值位置摆放（区间两端就是数据的最小/最大值）
             val axisStyle = remember {
                 TextStyle(fontSize = 8.5.sp, fontFamily = FontFamily.Monospace)
@@ -164,7 +237,7 @@ fun PowerChart(
             }
             Box(
                 Modifier
-                    .height(176.dp)
+                    .height(resolvedHeight)
                     .width(axisWidth),
             ) {
                 ticks.forEach { tick ->
@@ -179,7 +252,7 @@ fun PowerChart(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             // 刻度文字中心对齐到它的数值高度
-                            .offset(y = 176.dp * fraction - 6.dp),
+                            .offset(y = resolvedHeight * fraction - 6.dp),
                     )
                 }
             }
@@ -188,46 +261,118 @@ fun PowerChart(
             Box(
                 Modifier
                     .weight(1f)
-                    .height(176.dp)
+                    .height(resolvedHeight)
                     .onSizeChanged { plotSize = it }
-                    .pointerInput(windowMs) {
-                        detectHorizontalDragGestures(
-                            onDragStart = { dragAccum = 0f },
-                            onHorizontalDrag = { change, dragAmount ->
-                                change.consume()
-                                dragAccum += dragAmount
-                                val widthPx = size.width.toFloat().coerceAtLeast(1f)
-                                // 向右拖 = 看更早的数据，偏移量增大
-                                val deltaMs = (dragAccum / widthPx * windowMs).roundToLong()
-                                dragAccum = 0f
-                                currentOnPan(deltaMs)
-                            },
-                        )
-                    }
-                    // 单击（与拖动是两个独立手势检测器，互不影响）：
-                    // 把点击位置映射回时间，取最近的样本弹气泡
-                    .pointerInput(windowMs) {
-                        detectTapGestures { offset ->
-                            val list = tapSamples
-                            if (list.size < 2) return@detectTapGestures
+                    .pointerInput(Unit) {
+                        // 按 x 取最近样本并弹气泡（十字交叉点用样本真实坐标）
+                        fun showBubbleAt(x: Float) {
                             val w = size.width.toFloat().coerceAtLeast(1f)
-                            val start = list.first().timestamp
-                            val end = list.last().timestamp
-                            val tapped = start + ((offset.x / w).coerceIn(0f, 1f) * (end - start)).toLong()
-                            var nearest = list.first()
-                            var bestGap = Long.MAX_VALUE
-                            for (s in list) {
-                                val gap = abs(s.timestamp - tapped)
-                                if (gap < bestGap) {
-                                    bestGap = gap
-                                    nearest = s
+                            val h = size.height.toFloat().coerceAtLeast(1f)
+                            sampleAtX(x, w)?.let { (s, sx) ->
+                                bubble = BubbleState(
+                                    s,
+                                    sx,
+                                    yOfValue(
+                                        s.valueOf(Metric.POWER, scaleLive),
+                                        axisMinLive,
+                                        axisMaxLive,
+                                        h,
+                                    ),
+                                )
+                                currentOnInspect(s)
+                            }
+                        }
+
+                        // 自己写手势循环：需要在"单指拖动 / 双指缩放 / 点击"之间切换，
+                        // detectHorizontalDragGestures + detectTapGestures 两个检测器
+                        // 互相抢事件，做不到"第二根手指落下就改成缩放"。
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val downX = down.position.x
+                            var lastX = downX
+                            var totalDx = 0f
+                            var totalDy = 0f
+                            // 0 = 还没定向，1 = 横向（图表自己处理），2 = 竖向（让给页面滚动）
+                            var axis = 0
+                            // 双指缩放状态
+                            var zooming = false
+                            var lastSpan = 0f
+
+                            // 锁定：按下即开始读数（气泡跟手），滑动只换取样的点
+                            if (currentLocked) {
+                                showBubbleAt(downX)
+                            }
+
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) break
+
+                                if (pressed.size >= 2) {
+                                    // 双指：捏合缩放窗口长度（锁定态忽略）
+                                    if (!currentLocked) {
+                                        val span = (pressed[0].position - pressed[1].position).getDistance()
+                                        if (!zooming) {
+                                            zooming = true
+                                            axis = 1
+                                            lastSpan = span
+                                            // 缩放前若有单击气泡，先收掉，避免气泡停在旧点上
+                                            bubble = null
+                                            currentOnInspect(null)
+                                        } else if (lastSpan > 1f) {
+                                            val ratio = (span / lastSpan).coerceIn(0.5f, 2f)
+                                            val next = (currentWindowMs / ratio).roundToLong()
+                                                .coerceIn(Prefs.MIN_WINDOW_MS, Prefs.MAX_WINDOW_MS)
+                                            if (next != currentWindowMs) {
+                                                // 以窗口中心为锚点缩放，偏移按窗口变化的一半修正，
+                                                // 否则一捏合窗口就整个跳回最新（看不到原来那段）
+                                                val anchorShift = (currentWindowMs - next) / 2
+                                                currentOnGesture(ChartGesture.Zoom(next, anchorShift))
+                                            }
+                                            lastSpan = span
+                                        }
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                    continue
+                                }
+
+                                val change = pressed.first()
+                                val deltaX = change.position.x - lastX
+                                lastX = change.position.x
+                                totalDx += abs(deltaX)
+                                totalDy += abs(change.position.y - change.previousPosition.y)
+
+                                // 定向：曲线只吃横向手势，竖向滑动交给外层页面滚动，
+                                // 否则手指想上下滚页面会被曲线吞掉。
+                                if (axis == 0 && totalDx + totalDy > 12f) {
+                                    axis = if (totalDx >= totalDy) 1 else 2
+                                    if (axis == 2 && !currentLocked) {
+                                        bubble = null
+                                    }
+                                }
+                                if (axis == 2) continue
+
+                                if (currentLocked) {
+                                    // 锁定：横向滑动 = 移动读数点，不改变曲线
+                                    showBubbleAt(change.position.x)
+                                    change.consume()
+                                } else if (!zooming && axis == 1) {
+                                    // 未锁定：横向拖动平移窗口
+                                    val w = size.width.toFloat().coerceAtLeast(1f)
+                                    val deltaMs = (deltaX / w * currentWindowMs).roundToLong()
+                                    if (deltaMs != 0L) currentOnGesture(ChartGesture.Pan(deltaMs))
+                                    change.consume()
                                 }
                             }
-                            bubble = BubbleState(nearest, offset.x, offset.y)
+
+                            // 松手：未锁定、没定向/纯点击 = 单击读数
+                            if (!currentLocked && axis == 0 && !zooming) {
+                                showBubbleAt(downX)
+                            }
                         }
                     },
             ) {
-                Canvas(Modifier.fillMaxWidth().height(176.dp)) {
+                Canvas(Modifier.fillMaxWidth().height(resolvedHeight)) {
                     val w = size.width
                     val h = size.height
                     val span = (axisMax - axisMin).coerceAtLeast(1e-6f)
@@ -270,7 +415,6 @@ fun PowerChart(
                         h - ((value - axisMin) / span).coerceIn(0f, 1f) * h
 
                     ordered.forEach { metric ->
-                        val maxValue = axisMax
                         val isPower = metric == Metric.POWER
 
                         // 按每段各自的充放电状态取色：历史放电段保持深红，
@@ -364,31 +508,63 @@ fun PowerChart(
                         }
                     }
 
-                    // 最新点光标
-                    latestSample?.let { s ->
-                        val x = xOf(s.timestamp)
+                    // 最新点光标：只在跟随时画（锁定/回看历史时"最新"不在窗口里，画出来会误导）
+                    if (!locked && panOffsetMs == 0L) {
+                        latestSample?.let { s ->
+                            val x = xOf(s.timestamp)
+                            drawLine(
+                                CodeColors.TextDim.copy(alpha = 0.3f),
+                                Offset(x, 0f),
+                                Offset(x, h),
+                                1.dp.toPx(),
+                            )
+                        }
+                    }
+
+                    // 读数十字虚线：细横线 + 细竖线，交叉点就是气泡取的那个样本，
+                    // 让用户一眼看清"戳的是哪个点、气泡是哪个点的数据"
+                    bubble?.let { state ->
+                        val dash = PathEffect.dashPathEffect(
+                            floatArrayOf(3.dp.toPx(), 3.dp.toPx()),
+                        )
+                        val crossColor = CodeColors.Text.copy(alpha = 0.45f)
                         drawLine(
-                            CodeColors.TextDim.copy(alpha = 0.3f),
-                            Offset(x, 0f),
-                            Offset(x, h),
-                            1.dp.toPx(),
+                            crossColor,
+                            Offset(0f, state.markerY),
+                            Offset(w, state.markerY),
+                            0.8.dp.toPx(),
+                            pathEffect = dash,
+                        )
+                        drawLine(
+                            crossColor,
+                            Offset(state.markerX, 0f),
+                            Offset(state.markerX, h),
+                            0.8.dp.toPx(),
+                            pathEffect = dash,
+                        )
+                        // 交叉点画一个实心小圆，强调"就是这个点"
+                        drawCircle(
+                            color = CodeColors.Text.copy(alpha = 0.85f),
+                            radius = 2.2.dp.toPx(),
+                            center = Offset(state.markerX, state.markerY),
                         )
                     }
                 }
 
-                // 单击气泡：贴在点击位置上方，5 秒后由 LaunchedEffect 自动关掉
+                // 读数气泡：贴在十字交叉点上方，横向夹在绘图区内
                 bubble?.let { state ->
                     ChartBubble(
                         sample = state.sample,
                         ordered = ordered,
                         scale = scale,
-                        tapX = state.tapX,
-                        tapY = state.tapY,
+                        tapX = state.markerX,
+                        tapY = state.markerY,
                         plotWidthPx = plotSize.width,
                         timeFormatSec = timeFormatSec,
                         plugSource = plugSource,
                     )
                 }
+            }
             }
         }
 
@@ -408,8 +584,11 @@ fun PowerChart(
                 maxLines = 1,
             )
             Text(
-                text = if (panOffsetMs > 0) "松手回弹" else "← 拖动查看历史 →",
-                color = CodeColors.Comment,
+                text = when {
+                    locked -> "已锁定 · 滑动读数"
+                    else -> hint
+                },
+                color = if (locked) CodeColors.LevelLine else CodeColors.Comment,
                 fontSize = 9.sp,
                 maxLines = 1,
             )
@@ -424,7 +603,13 @@ fun PowerChart(
     }
 }
 
-/** 单击气泡：显示被点中样本的时间与全部勾选指标的值。 */
+/** 某个数值在绘图区里的 y 坐标（与 Canvas 内的 yOf 同一套映射）。 */
+private fun yOfValue(value: Float, axisMin: Float, axisMax: Float, height: Float): Float {
+    val span = (axisMax - axisMin).coerceAtLeast(1e-6f)
+    return height - ((value - axisMin) / span).coerceIn(0f, 1f) * height
+}
+
+/** 读数气泡：显示被点中样本的时间与全部勾选指标的值。 */
 @Composable
 private fun ChartBubble(
     sample: PowerSample,
