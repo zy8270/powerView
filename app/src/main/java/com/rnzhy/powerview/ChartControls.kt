@@ -325,8 +325,12 @@ fun IntervalPickerButton(
 /**
  * 锁图标。
  *
- * **状态语义要和按钮一致**：没锁定 = 解锁（锁梁翘起、脱离锁体），
- * 锁定后 = 闭合（锁梁完整扣在锁体上）。之前写反了，未激活时反而画成锁住的样子。
+ * **状态语义要和按钮一致**：没锁定 = 解锁，锁定后 = 闭合。
+ *
+ * 两种状态**锁梁都水平居中在锁体正上方**（早先解锁态把锁梁右移到 0.66w，
+ * 右腿跑到锁体外面去了，看起来整个上半圆和锁体错开——用户报的就是这个）：
+ * - 锁定：锁梁半圆的圆心落在锁体顶边，左右两条腿都插进锁体，完全闭合；
+ * - 解锁：锁梁整体抬高，**只留右腿**落到锁体，左侧空出缺口——一眼看出没锁上。
  */
 private fun DrawScope.lockIcon(color: Color, locked: Boolean, size: Size) {
     val w = size.width
@@ -335,45 +339,36 @@ private fun DrawScope.lockIcon(color: Color, locked: Boolean, size: Size) {
     // 锁体
     drawRoundRect(
         color = color,
-        topLeft = Offset(w * 0.2f, h * 0.45f),
-        size = Size(w * 0.6f, h * 0.45f),
+        topLeft = Offset(w * 0.2f, h * 0.5f),
+        size = Size(w * 0.6f, h * 0.4f),
         cornerRadius = CornerRadius(w * 0.1f),
         style = Stroke(width = stroke, cap = StrokeCap.Round),
     )
+    // 锁梁半径与横向位置：两种状态一致，只有高度和"几条腿"不同
+    val cx = w * 0.5f
+    val r = w * 0.19f
+    // 半圆圆心 y：锁定 = 锁体顶边（腿插进去），解锁 = 抬高到 0.38h
+    val arcCy = if (locked) h * 0.5f else h * 0.38f
+    drawArc(
+        color = color,
+        startAngle = 180f,
+        sweepAngle = 180f,
+        useCenter = false,
+        topLeft = Offset(cx - r, arcCy - r),
+        size = Size(r * 2f, r * 2f),
+        style = Stroke(width = stroke, cap = StrokeCap.Round),
+    )
+    // 腿一律画到锁体顶边以下一点（0.56h），锁体内部被填住，
+    // 视觉上就是"腿插进锁体"，不会悬在半空
+    val legBottom = h * 0.56f
+    drawLine(
+        color, Offset(cx + r, arcCy), Offset(cx + r, legBottom),
+        strokeWidth = stroke, cap = StrokeCap.Round,
+    )
     if (locked) {
-        // 闭合：锁梁居中扣在锁体上，左右两条腿都落到锁体
-        val cx = w * 0.5f
-        drawArc(
-            color = color,
-            startAngle = 180f,
-            sweepAngle = 180f,
-            useCenter = false,
-            topLeft = Offset(cx - w * 0.2f, h * 0.16f),
-            size = Size(w * 0.4f, h * 0.4f),
-            style = Stroke(width = stroke, cap = StrokeCap.Round),
-        )
+        // 左腿也只在上锁时才有：两条腿都插进锁体 = 闭合
         drawLine(
-            color, Offset(cx - w * 0.2f, h * 0.36f), Offset(cx - w * 0.2f, h * 0.47f),
-            strokeWidth = stroke, cap = StrokeCap.Round,
-        )
-        drawLine(
-            color, Offset(cx + w * 0.2f, h * 0.36f), Offset(cx + w * 0.2f, h * 0.47f),
-            strokeWidth = stroke, cap = StrokeCap.Round,
-        )
-    } else {
-        // 解锁：锁梁整体右移并抬高，只有一条腿落回锁体，缺口朝左 —— 一眼看出没锁
-        val cx = w * 0.66f
-        drawArc(
-            color = color,
-            startAngle = 180f,
-            sweepAngle = 180f,
-            useCenter = false,
-            topLeft = Offset(cx - w * 0.2f, h * 0.1f),
-            size = Size(w * 0.4f, h * 0.36f),
-            style = Stroke(width = stroke, cap = StrokeCap.Round),
-        )
-        drawLine(
-            color, Offset(cx + w * 0.2f, h * 0.28f), Offset(cx + w * 0.2f, h * 0.47f),
+            color, Offset(cx - r, arcCy), Offset(cx - r, legBottom),
             strokeWidth = stroke, cap = StrokeCap.Round,
         )
     }

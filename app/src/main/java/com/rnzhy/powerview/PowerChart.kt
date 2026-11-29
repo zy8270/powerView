@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -244,6 +245,7 @@ fun PowerChart(
                 TextStyle(fontSize = 8.5.sp, fontFamily = FontFamily.Monospace)
             }
             val measurer = rememberTextMeasurer()
+            val textMeasurer = measurer
             val density = androidx.compose.ui.platform.LocalDensity.current
             val axisWidth = remember(ticks, measurer, density) {
                 val widest = ticks
@@ -423,7 +425,22 @@ fun PowerChart(
                         )
                     }
 
+                    // 一条记录都没有：网格照画（保持"这是一张图"的观感），
+                    // 中间给一句提示。**不能整个组件换成空状态**——那样手势会跟着
+                    // 消失，用户就再也滑不回有数据的时段了。
                     if (samples.size < 2) {
+                        val msg = "该时段暂无记录"
+                        val measured = textMeasurer.measure(
+                            msg,
+                            TextStyle(fontSize = 12.sp, color = CodeColors.TextDim),
+                        )
+                        drawText(
+                            textLayoutResult = measured,
+                            topLeft = Offset(
+                                (w - measured.size.width) / 2f,
+                                (h - measured.size.height) / 2f,
+                            ),
+                        )
                         return@Canvas
                     }
 

@@ -71,21 +71,34 @@ class PowerOverlay(private val context: Context) {
     fun attach(): Boolean {
         if (attached) return true
         if (!canDrawOverlays()) return false
-        var ok = false
-        runOnMainSync {
-            if (attached) {
-                ok = true
-            } else {
-                ok = attachOnMain()
-            }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return if (attached) true else attachOnMain()
         }
-        return ok
+        // **不能在后台线程里 CountDownLatch 等主线程**：主线程一旦忙（比如正在
+        // 扫记录画曲线）就会等到超时返回 false，而 attachOnMain 稍后照样把 View
+        // 加上去——调用方没拿到引用，下一次采样又新建一个，于是叠出好几个
+        // 谁也不更新的孤儿悬浮窗（用户报的"4 个悬浮窗、数字卡住"）。
+        // 现在统一 post 到主线程执行，成败由 [onAttachResult] 回调，不再有竞态。
+        mainHandler.post {
+            val ok = if (attached) true else attachOnMain()
+            onAttachResult?.invoke(ok)
+        }
+        return false
     }
+
+    /** attach() 异步完成时的回调（仅在非主线程调用 attach() 时触发）。 */
+    var onAttachResult: ((Boolean) -> Unit)? = null
+
+    /** 是否真的挂在 WindowManager 上（调用方据此判断要不要重挂）。 */
+    val isAttached: Boolean
+        get() = attached && root != null
 
     private fun canDrawOverlays(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
 
     private fun attachOnMain(): Boolean {
+        // 幂等：任何路径重复调用都只保留一个 View，绝不叠出第二个悬浮窗
+        if (attached && root != null) return true
         val density = context.resources.displayMetrics.density
 
         val container = FrameLayout(context).apply {
@@ -287,23 +300,6 @@ class PowerOverlay(private val context: Context) {
             block()
         } else {
             mainHandler.post(block)
-        }
-    }
-
-    /** 同步在 UI 线程执行，用于需要返回值（addView 成败）的场景。 */
-    private fun runOnMainSync(block: () -> Unit) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            block()
-        } else {
-            val latch = java.util.concurrent.CountDownLatch(1)
-            mainHandler.post {
-                try {
-                    block()
-                } finally {
-                    latch.countDown()
-                }
-            }
-            latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
         }
     }
 

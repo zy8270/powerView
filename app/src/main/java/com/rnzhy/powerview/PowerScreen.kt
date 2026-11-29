@@ -97,7 +97,55 @@ private data class ChartData(
     val spanMinutes: Long,
     val totalCount: Int,
     val rawEnergy: ChartEnergy,
+    /** 数据实际存在的连续区间（升序），用于平移时跳过空档。 */
+    val ranges: List<LongRange> = emptyList(),
 )
+
+/**
+ * 判定"断档"的间隔阈值：相邻两条记录的间隔超过它，就算两段独立数据。
+ *
+ * 正常采样是 0.5~3 秒一条，取 2 分钟足够宽松——中间夹着几次采样失败也不会
+ * 把一段连续记录误切成两段，而 App 被杀 / 手机重启 / 手动停止记录留下的
+ * 空洞（动辄几十分钟到几小时）一定超过它。
+ */
+private const val DATA_GAP_MS = 2 * 60_000L
+
+/**
+ * 窗口落在空档里时，把它挪到最近的一段数据上。
+ *
+ * 参数是"窗口右端的时间戳"（`now - panOffsetMs`）与窗口长度；
+ * 返回新的 `panOffsetMs`（`now - 新右端`）。
+ *
+ * [backward] 为 true 表示用户正往更早的方向拖（panOffset 变大）——
+ * 这时优先跳到空档**左侧**那段数据的右端，保持"继续往回看"的直觉；
+ * 否则跳到空档**右侧**那段数据的左端。
+ */
+private fun snapIntoData(
+    now: Long,
+    panOffsetMs: Long,
+    windowMs: Long,
+    ranges: List<LongRange>,
+    backward: Boolean,
+): Long {
+    if (ranges.isEmpty()) return panOffsetMs
+    val end = now - panOffsetMs
+    val start = end - windowMs
+    // 已经贴着某段数据（窗口与它有交集）就不用动
+    if (ranges.any { it.first < end && it.last > start }) return panOffsetMs
+
+    // 空档左侧最近的一段（右端 <= 窗口左端）与右侧最近的一段（左端 >= 窗口右端）
+    val left = ranges.filter { it.last <= start }.maxByOrNull { it.last }
+    val right = ranges.filter { it.first >= end }.minByOrNull { it.first }
+
+    val targetEnd = when {
+        left == null && right == null -> return panOffsetMs
+        left == null -> right!!.first
+        right == null -> left.last
+        backward -> left.last
+        else -> right.first
+    }
+    return (now - targetEnd).coerceAtLeast(0L)
+}
 
 /** 列表分页大小：首屏一批，之后每滑到底部追加一批。 */
 private const val LIST_BATCH = 200
@@ -199,7 +247,7 @@ fun PowerScreen(
     }
 
     val chartData by produceState(
-        initialValue = ChartData(emptyList(), 0, 0, ChartEnergy(0.0, 0.0)),
+        initialValue = ChartData(emptyList(), 0, 0, ChartEnergy(0.0, 0.0), emptyList()),
         windowMs,
         panOffsetMs,
         recorderVersion,
@@ -208,42 +256,40 @@ fun PowerScreen(
         locked,
         lockAnchorMs,
     ) {
-        // 锁定时"现在"停在锁定那一刻，曲线不再往前走
-        val now = if (locked) lockAnchorMs else System.currentTimeMillis()
-        val end = now - panOffsetMs
-        val start = end - windowMs
-        // 锁定后不能走 query()（那个会一直取到记录末尾，曲线还是会往前爬），
-        // 必须用带右端点的 queryRange 把窗口真正钉死。
-        val live = panOffsetMs == 0L && !locked
-        val plug = activePlug
-        val samples: List<PowerSample>
-        val rawEnergy: ChartEnergy
-        val spanMinutes: Long
-        val totalCount: Int
-        if (plug == null) {
-            val span = PowerRecorder.span()
-            samples = if (live) {
-                PowerRecorder.query(start, maxPoints = 300)
+        // 查询必须走 IO 线程：queryRange / energyBetween 要扫当天的全部原始记录，
+        // 记录攒到几万条时在主线程做会直接卡死 UI（表现就是"App 突然卡住然后闪退"）。
+        val data = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            // 锁定时"现在"停在锁定那一刻，曲线不再往前走
+            val now = if (locked) lockAnchorMs else System.currentTimeMillis()
+            val end = now - panOffsetMs
+            val start = end - windowMs
+            // 锁定后不能走 query()（那个会一直取到记录末尾，曲线还是会往前爬），
+            // 必须用带右端点的 queryRange 把窗口真正钉死。
+            val live = panOffsetMs == 0L && !locked
+            val plug = activePlug
+            if (plug == null) {
+                ChartData(
+                    samples = if (live) PowerRecorder.query(start, maxPoints = 300)
+                    else PowerRecorder.queryRange(start, end, maxPoints = 300),
+                    // 能量与曲线同一窗口，但直接对原始记录积分（曲线降采样保留峰值，不能拿来积分）
+                    rawEnergy = PowerRecorder.energyBetween(start, if (live) end + 1 else end),
+                    spanMinutes = PowerRecorder.span()?.let { (it.last - it.first) / 60_000L } ?: 0,
+                    totalCount = PowerRecorder.size(),
+                    ranges = PowerRecorder.dataRanges(DATA_GAP_MS),
+                )
             } else {
-                PowerRecorder.queryRange(start, end, maxPoints = 300)
+                val rec = PlugManager.recorder(plug.did)
+                ChartData(
+                    samples = if (live) rec.query(start, maxPoints = 300)
+                    else rec.queryRange(start, end, maxPoints = 300),
+                    rawEnergy = rec.energyBetween(start, if (live) end + 1 else end),
+                    spanMinutes = rec.span()?.let { (it.last - it.first) / 60_000L } ?: 0,
+                    totalCount = rec.size(),
+                    ranges = rec.dataRanges(DATA_GAP_MS),
+                )
             }
-            // 能量与曲线同一窗口，但直接对原始记录积分（曲线降采样保留峰值，不能拿来积分）
-            rawEnergy = PowerRecorder.energyBetween(start, if (live) end + 1 else end)
-            spanMinutes = if (span == null) 0 else (span.last - span.first) / 60_000L
-            totalCount = PowerRecorder.size()
-        } else {
-            val rec = PlugManager.recorder(plug.did)
-            val span = rec.span()
-            samples = if (live) {
-                rec.query(start, maxPoints = 300)
-            } else {
-                rec.queryRange(start, end, maxPoints = 300)
-            }
-            rawEnergy = rec.energyBetween(start, if (live) end + 1 else end)
-            spanMinutes = if (span == null) 0 else (span.last - span.first) / 60_000L
-            totalCount = rec.size()
         }
-        value = ChartData(samples, spanMinutes, totalCount, rawEnergy)
+        value = data
     }
 
     val maxPanMs = remember(chartData.spanMinutes, windowMs) {
@@ -281,7 +327,21 @@ fun PowerScreen(
         interactionTick++
         when (gesture) {
             is ChartGesture.Pan -> {
-                panOffsetMs = (panOffsetMs + gesture.deltaMs).coerceIn(0L, maxPanMs)
+                val raw = (panOffsetMs + gesture.deltaMs).coerceIn(0L, maxPanMs)
+                // 滑到没有记录的空档就**直接跳过**，贴着最近的有数据的一段，
+                // 而不是把整张图换成"暂无数据"（用户明确要求：没有数据的部分直接跳过，
+                // 跟有数据的部分连接在一起）。
+                panOffsetMs = if (chartData.ranges.isEmpty()) {
+                    raw
+                } else {
+                    snapIntoData(
+                        now = if (locked) lockAnchorMs else System.currentTimeMillis(),
+                        panOffsetMs = raw,
+                        windowMs = windowMs,
+                        ranges = chartData.ranges,
+                        backward = gesture.deltaMs > 0,
+                    ).coerceIn(0L, maxPanMs)
+                }
             }
 
             is ChartGesture.Zoom -> {
@@ -589,6 +649,9 @@ fun PowerScreen(
                     modifier = Modifier.fillMaxSize(),
                     fullscreen = true,
                     onExitFullscreen = { listFullscreen = false },
+                    headerLeading = {
+                        BackChevronButton(onClick = { listFullscreen = false })
+                    },
                 )
             }
         }
@@ -636,13 +699,10 @@ private fun ListFullscreen(
         Column(
             Modifier
                 .fillMaxSize()
-                .padding(start = 6.dp, top = 4.dp, end = 6.dp, bottom = 4.dp),
+                // 顶部只留很小的余量：返回 v 标已经挪进表格表头里了，
+                // 不再单独占一行压在屏幕最上沿（那里的点击容易被状态栏/挖孔吃掉）。
+                .padding(start = 6.dp, top = 2.dp, end = 6.dp, bottom = 4.dp),
         ) {
-            // 左上角返回 v 标（无背景）：统一指向左侧，与横屏曲线全屏一致
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                BackChevronButton(onClick = onExit)
-            }
-            Spacer(Modifier.height(4.dp))
             Box(Modifier.weight(1f).fillMaxWidth()) { content() }
         }
     }
@@ -758,23 +818,20 @@ private fun ChartFullscreen(
             Row(Modifier.weight(1f)) {
                 // 曲线本体占满左侧，高度按可用空间铺开
                 Box(Modifier.weight(1f).fillMaxHeight()) {
-                    if (data.samples.isEmpty()) {
-                        EmptyHint("暂无数据")
-                    } else {
-                        PowerChart(
-                            samples = data.samples,
-                            windowMs = windowMs,
-                            panOffsetMs = panOffsetMs,
-                            scale = scale,
-                            metrics = metrics,
-                            locked = locked,
-                            plotHeight = null,
-                            onGesture = onGesture,
-                            modifier = Modifier.fillMaxSize(),
-                            plugSource = plugSource,
-                            hint = hint,
-                        )
-                    }
+                    // 同上：空窗口也画图，靠画布内的提示文字说明，手势始终在
+                    PowerChart(
+                        samples = data.samples,
+                        windowMs = windowMs,
+                        panOffsetMs = panOffsetMs,
+                        scale = scale,
+                        metrics = metrics,
+                        locked = locked,
+                        plotHeight = null,
+                        onGesture = onGesture,
+                        modifier = Modifier.fillMaxSize(),
+                        plugSource = plugSource,
+                        hint = hint,
+                    )
                 }
                 Spacer(Modifier.width(10.dp))
                 // 右侧竖排：只剩锁定 + 全屏，都贴底（时间选择器已上移到右上角）
@@ -1187,22 +1244,21 @@ private fun ChartCard(
                 textAlign = TextAlign.Start,
             )
             Spacer(Modifier.height(8.dp))
-            if (data.samples.isEmpty()) {
-                EmptyHint("暂无数据，登录小米账号并添加插座后开始记录")
-            } else {
-                PowerChart(
-                    samples = data.samples,
-                    windowMs = windowMs,
-                    panOffsetMs = panOffsetMs,
-                    scale = scale,
-                    metrics = metrics,
-                    locked = locked,
-                    onGesture = onGesture,
-                    modifier = Modifier.fillMaxWidth(),
-                    plugSource = plugSource,
-                    hint = hint,
-                )
-            }
+            // **永远渲染曲线本体**，空窗口由它自己在画布中间提示"该时段暂无记录"。
+            // 之前是 if (samples.isEmpty()) 整个换成 EmptyHint，组件被替换后手势
+            // 也跟着消失，滑进空档就再也滑不回来了（用户报的严重 bug）。
+            PowerChart(
+                samples = data.samples,
+                windowMs = windowMs,
+                panOffsetMs = panOffsetMs,
+                scale = scale,
+                metrics = metrics,
+                locked = locked,
+                onGesture = onGesture,
+                modifier = Modifier.fillMaxWidth(),
+                plugSource = plugSource,
+                hint = hint,
+            )
             Spacer(Modifier.height(10.dp))
             // 指标勾选 + 当前值：功率常驻不在此列，可勾选电量/电压/电流/温度
             MetricToggles(
@@ -1283,6 +1339,8 @@ private fun SampleList(
     fullscreen: Boolean = false,
     onRequestFullscreen: () -> Unit = {},
     onExitFullscreen: () -> Unit = {},
+    /** 表头最左侧的额外控件（全屏时放返回 v 标，跟着表格走而不是压在通知栏上）。 */
+    headerLeading: (@Composable () -> Unit)? = null,
 ) {
     var rows by remember { mutableStateOf(emptyList<PowerSample>()) }
     var reachedOldest by remember { mutableStateOf(false) }
@@ -1389,20 +1447,32 @@ private fun SampleList(
         shape = RoundedCornerShape(10.dp),
     ) {
         Column(Modifier.fillMaxHeight()) {
-            // 表头：横向滚动与列表联动（共用同一个 hScroll 状态）
+            // 表头行：返回 v 标**固定在左侧不参与横向滚动**（否则往右滚表格时
+            // 它会跟着滚出屏幕，就点不到了），右边是随表格一起横向滚动的列标题。
             Row(
                 Modifier
-                    .horizontalScroll(hScroll)
-                    .width(TABLE_WIDTH)
-                    .background(CodeColors.PanelAlt)
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                    .fillMaxWidth()
+                    .background(CodeColors.PanelAlt),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                ListHeaderCell("时间", 152.dp)
-                ListHeaderCell("功率 W", 66.dp)
-                ListHeaderCell("电压 V", 62.dp)
-                ListHeaderCell(if (unitMa) "电流 mA" else "电流 uA", 74.dp)
-                ListHeaderCell("温度 °C", 62.dp)
-                ListHeaderCell(if (plugDid != null) "开关" else "电量 %", 56.dp)
+                // 全屏时才有：放在表头里而不是屏幕最上沿，避免被状态栏/挖孔挡住点击
+                headerLeading?.let {
+                    Box(Modifier.padding(start = 6.dp)) { it() }
+                }
+                Row(
+                    Modifier
+                        .weight(1f)
+                        .horizontalScroll(hScroll)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ListHeaderCell("时间", 152.dp)
+                    ListHeaderCell("功率 W", 66.dp)
+                    ListHeaderCell("电压 V", 62.dp)
+                    ListHeaderCell(if (unitMa) "电流 mA" else "电流 uA", 74.dp)
+                    ListHeaderCell("温度 °C", 62.dp)
+                    ListHeaderCell(if (plugDid != null) "开关" else "电量 %", 56.dp)
+                }
             }
             HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
             if (display.isEmpty()) {

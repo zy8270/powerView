@@ -172,4 +172,33 @@ class ChartGestureTest {
         rule.waitForIdle()
         assertTrue("锁定后不应产生任何平移/缩放手势，实际 $gestures", gestures == 0)
     }
+
+    /**
+     * 空窗口（滑到没有记录的时段）必须仍然接受平移手势。
+     *
+     * 之前 ChartCard 用 `if (samples.isEmpty()) EmptyHint(...) else PowerChart(...)`
+     * 把曲线整个换掉，手势跟着消失，用户滑进空档就再也滑不回来——这是必须防住的回归。
+     */
+    @Test
+    fun emptyWindow_stillAcceptsPan() {
+        var panSum = 0L
+        rule.setContent {
+            PowerViewTheme {
+                PowerChart(
+                    samples = emptyList(),
+                    windowMs = 300_000L,
+                    panOffsetMs = 0L,
+                    scale = DisplayScale.Identity,
+                    metrics = emptySet(),
+                    modifier = Modifier.fillMaxWidth().testTag("chart"),
+                    onGesture = { g -> if (g is ChartGesture.Pan) panSum += g.deltaMs },
+                )
+            }
+        }
+        rule.onNodeWithTag("chart").performTouchInput {
+            swipeRight(startX = centerX - 200f, endX = centerX + 200f)
+        }
+        rule.waitForIdle()
+        assertTrue("空窗口也必须能平移，实际 $panSum", panSum > 0)
+    }
 }

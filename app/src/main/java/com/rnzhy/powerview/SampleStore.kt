@@ -358,6 +358,44 @@ class DailySampleStore(
         return out
     }
 
+    /**
+     * 数据实际存在的连续区间（相邻样本间隔超过 [gapMs] 就切成两段）。
+     *
+     * 曲线平移时用它**跳过完全没有记录的空档**：App 被系统杀掉、手机重启、
+     * 或用户中途停止记录都会留下几小时的空洞，滑进去只会看到一张空图；
+     * 有了这些区间就能把窗口吸附到最近的有数据的边缘。
+     *
+     * 区间个数与"断档次数"同阶（通常个位数），所以返回值很小，可以放心缓存。
+     */
+    @Synchronized
+    fun dataRanges(gapMs: Long): List<LongRange> {
+        val days = availableDays()
+        if (days.isEmpty()) return emptyList()
+        val out = ArrayList<LongRange>()
+        var segStart = 0L
+        var prev = 0L
+        var has = false
+        for (day in days) {
+            val ring = ringOf(day)
+            for (i in 0 until ring.count) {
+                val t = ring.timeAt(i)
+                if (!has) {
+                    segStart = t
+                    prev = t
+                    has = true
+                    continue
+                }
+                if (t - prev > gapMs) {
+                    out += segStart..prev
+                    segStart = t
+                }
+                prev = t
+            }
+        }
+        if (has) out += segStart..prev
+        return out
+    }
+
     fun query(sinceMs: Long, maxPoints: Int = 300): List<PowerSample> {
         val end = span()?.last ?: return emptyList()
         return queryRange(sinceMs, end + 1, maxPoints)

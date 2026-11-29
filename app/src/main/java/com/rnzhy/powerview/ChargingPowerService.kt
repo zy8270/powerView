@@ -192,21 +192,35 @@ class ChargingPowerService : Service() {
             detachOverlay()
             return
         }
-        if (overlayReady && overlay != null) return
+        // 已经挂好且确实在屏上就什么都不做。
+        // 注意 overlayReady 只是"曾经挂成功过"的标记，真正是否在屏上要看 attached。
+        val current = overlay
+        if (current != null && current.isAttached) return
         // 系统层面没授权时直接跳过，避免每次采样都白跑一次 addView
         if (!canDrawOverlays()) return
+        // 单实例：任何时候只允许存在一个悬浮窗。旧对象先摘掉，再挂新的，
+        // 否则并发/异常路径下会残留孤儿 View（用户遇到过 4 个悬浮窗叠在一起）。
+        current?.detach()
         val candidate = PowerOverlay(this)
-        if (candidate.attach()) {
-            overlay?.detach()
-            overlay = candidate
-            overlayReady = true
+        overlay = candidate
+        candidate.onAttachResult = { ok ->
+            if (!ok) {
+                // 挂失败就清掉引用，下一次采样重试；不要留一个"以为挂了"的僵尸对象
+                if (overlay === candidate) overlay = null
+                overlayReady = false
+            } else {
+                overlayReady = true
+            }
         }
+        candidate.attach()
     }
 
     private fun detachOverlay() {
-        overlay?.detach()
+        val o = overlay
         overlay = null
         overlayReady = false
+        o?.onAttachResult = null
+        o?.detach()
     }
 
     private fun canDrawOverlays(): Boolean =

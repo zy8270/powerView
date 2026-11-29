@@ -149,7 +149,10 @@ object PowerRecorder {
     fun energyBetween(fromMs: Long, toMs: Long): ChartEnergy =
         store?.energyBetween(fromMs, toMs) ?: ChartEnergy(0.0, 0.0)
 
+    /** 数据实际存在的连续区间，供曲线平移时跳过空档（见 [SampleStore.dataRanges]）。 */
     @Synchronized
+    fun dataRanges(gapMs: Long): List<LongRange> = store?.dataRanges(gapMs) ?: emptyList()
+
     fun recent(limit: Int): List<PowerSample> = store?.recent(limit) ?: emptyList()
 
     @Synchronized
