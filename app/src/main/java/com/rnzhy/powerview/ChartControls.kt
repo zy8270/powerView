@@ -1,5 +1,11 @@
 package com.rnzhy.powerview
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -169,6 +175,78 @@ fun FullscreenButton(
         contentAlignment = Alignment.Center,
     ) {
         FullscreenIcon(color, fullscreen, Modifier.size(ControlIconSize))
+    }
+}
+
+/**
+ * 插座通断电按钮：正方形、与锁定/全屏同高。
+ *
+ * 颜色语义**直接取状态文字的颜色**（用户要求）：通电 = 「已通电」那种蓝
+ * （[CodeColors.PowerLine]），断电 = 「已断电」那种红（[CodeColors.Discharging]）。
+ * 图标是标准电源符号（圆环缺口朝上 + 一根竖线）。
+ *
+ * [switching] 为 true 时显示转圈动画并禁用点击——指令下发后要等设备回执，
+ * 这段时间再点会发出互相矛盾的指令。转圈用图标本身的颜色，不另配一套色。
+ *
+ * [enabled] 为 false（没选插座数据源 / 状态未知）时按钮整体变暗且不可点：
+ * 通断电是插座专属操作，电池源下它没有意义。
+ */
+@Composable
+fun PlugSwitchButton(
+    on: Boolean?,
+    switching: Boolean,
+    onToggle: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val active = enabled && on != null
+    val color = when {
+        !active -> CodeColors.TextDim
+        on == true -> CodeColors.PowerLine      // 已通电：蓝
+        else -> CodeColors.Discharging          // 已断电：红
+    }
+    Box(
+        modifier = modifier
+            .size(ChartControlHeight)
+            .clip(RoundedCornerShape(7.dp))
+            .background(
+                if (active && on == true) color.copy(alpha = 0.18f) else CodeColors.PanelAlt
+            )
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                enabled = active && !switching,
+                onClick = { on?.let { onToggle(!it) } },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (switching) {
+            // 转圈：不画图标，改为一段绕圈的弧
+            val transition = rememberInfiniteTransition(label = "plugSwitchSpin")
+            val angle by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 360f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 750, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "plugSwitchAngle",
+            )
+            Canvas(Modifier.size(ControlIconSize)) {
+                val stroke = size.width * 0.13f
+                drawArc(
+                    color = color,
+                    startAngle = angle,
+                    sweepAngle = 260f,
+                    useCenter = false,
+                    topLeft = Offset(stroke / 2f, stroke / 2f),
+                    size = Size(size.width - stroke, size.height - stroke),
+                    style = Stroke(width = stroke, cap = StrokeCap.Round),
+                )
+            }
+        } else {
+            PowerIcon(color, Modifier.size(ControlIconSize))
+        }
     }
 }
 
@@ -515,4 +593,43 @@ private fun ChevronDownIcon(color: Color, modifier: Modifier = Modifier) {
 @Composable
 private fun ClockIcon(color: Color, modifier: Modifier = Modifier) {
     Canvas(modifier) { clockIcon(color, size) }
+}
+
+@Composable
+private fun PowerIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) { powerIcon(color, size) }
+}
+
+/**
+ * 电源符号：一个缺口朝上的圆环 + 一根竖线。
+ *
+ * 缺口角度取 70°（左右各 35°），这样竖线两侧各留一点空隙，视觉上是标准的
+ * 电源开关图标，而不是「圆圈里插一根线」。
+ */
+private fun DrawScope.powerIcon(color: Color, size: Size) {
+    val w = size.width
+    val h = size.height
+    val stroke = w * 0.11f
+    val cx = w * 0.5f
+    val cy = h * 0.5f
+    val r = w * 0.36f
+    // 圆环：从 270°+35° 开始顺时针扫 290°，缺口正好在正上方（270°）
+    val gap = 70f
+    drawArc(
+        color = color,
+        startAngle = 270f + gap / 2f,
+        sweepAngle = 360f - gap,
+        useCenter = false,
+        topLeft = Offset(cx - r, cy - r),
+        size = Size(r * 2f, r * 2f),
+        style = Stroke(width = stroke, cap = StrokeCap.Round),
+    )
+    // 竖线：从圆环顶部稍上方穿进圆心附近
+    drawLine(
+        color = color,
+        start = Offset(cx, cy - r - stroke * 0.15f),
+        end = Offset(cx, cy + r * 0.05f),
+        strokeWidth = stroke,
+        cap = StrokeCap.Round,
+    )
 }

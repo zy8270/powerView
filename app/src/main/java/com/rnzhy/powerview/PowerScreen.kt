@@ -226,6 +226,20 @@ fun PowerScreen(
     val activePlug = plugDevices.firstOrNull { it.did == settings.miActiveDid }
     val plugLive = activePlug?.let { plugLiveMap[it.did] }
 
+    // 插座通断电：指令下发期间设备在 switchBusy 里，按钮据此显示转圈
+    val switchBusy by PlugManager.switchBusy.collectAsState()
+    val plugSwitching = activePlug != null && activePlug.did in switchBusy
+    val switchScope = rememberCoroutineScope()
+    val togglePlugSwitch: ((Boolean) -> Unit)? = activePlug?.let { plug ->
+        { target: Boolean ->
+            switchScope.launch {
+                if (!PlugManager.setSwitch(plug.did, target)) {
+                    Toast.makeText(ctx, "开关指令失败", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     val scale = remember(settings.dualCell, settings.currentUnitMa) { DisplayScale.of(settings) }
 
     // 预览窗口相对"最新"往回偏移的时间；0 = 跟随实时
@@ -547,6 +561,9 @@ fun PowerScreen(
                                 metricCandidates = Metric.Togglable.filter { it in supported },
                                 recordedText = "已记录${formatSpan(chartData.spanMinutes)}",
                                 plugSource = activePlug != null,
+                                plugSwitchOn = plugLive?.switchOn,
+                                plugSwitching = plugSwitching,
+                                onTogglePlugSwitch = togglePlugSwitch,
                                 panOffsetMs = panOffsetMs,
                                 locked = locked,
                                 onToggleLock = { toggleLock() },
@@ -649,6 +666,9 @@ fun PowerScreen(
                 },
                 onGesture = { onChartGesture(it) },
                 hint = chartHint,
+                plugSwitchOn = plugLive?.switchOn,
+                plugSwitching = plugSwitching,
+                onTogglePlugSwitch = togglePlugSwitch,
             )
         }
 
@@ -741,6 +761,9 @@ private fun ChartFullscreen(
     onWindowSelect: (Long) -> Unit,
     onGesture: (ChartGesture) -> Unit,
     hint: String,
+    plugSwitchOn: Boolean? = null,
+    plugSwitching: Boolean = false,
+    onTogglePlugSwitch: ((Boolean) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val activity = context as? android.app.Activity
@@ -843,12 +866,18 @@ private fun ChartFullscreen(
                     )
                 }
                 Spacer(Modifier.width(10.dp))
-                // 右侧竖排：只剩锁定 + 全屏，都贴底（时间选择器已上移到右上角）
+                // 右侧竖排：通断电 + 锁定 + 全屏，都贴底（时间选择器已上移到右上角）
                 Column(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Spacer(Modifier.weight(1f))
+                    PlugSwitchButton(
+                        on = plugSwitchOn,
+                        switching = plugSwitching,
+                        enabled = plugSource && onTogglePlugSwitch != null,
+                        onToggle = { target -> onTogglePlugSwitch?.invoke(target) },
+                    )
                     LockButton(locked = locked, onToggle = onToggleLock)
                     FullscreenButton(fullscreen = true, onToggle = onExit)
                 }
@@ -1201,6 +1230,12 @@ private fun ChartCard(
     onWindowSelect: (Long) -> Unit,
     onGesture: (ChartGesture) -> Unit,
     hint: String,
+    /** 插座开关状态（null = 未知/非插座源），供控制条上的通断电按钮用。 */
+    plugSwitchOn: Boolean? = null,
+    /** 通断电指令下发中：按钮显示转圈并禁用点击。 */
+    plugSwitching: Boolean = false,
+    /** 点通断电按钮：参数是**目标**状态。 */
+    onTogglePlugSwitch: ((Boolean) -> Unit)? = null,
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = CodeColors.Panel),
@@ -1281,6 +1316,15 @@ private fun ChartCard(
                     onSelect = onWindowSelect,
                 )
                 Spacer(Modifier.weight(1f))
+                // 通断电按钮在锁定左边（用户要求）。只有插座数据源才有意义：
+                // 电池源下置灰不可点。
+                PlugSwitchButton(
+                    on = plugSwitchOn,
+                    switching = plugSwitching,
+                    enabled = plugSource && onTogglePlugSwitch != null,
+                    onToggle = { target -> onTogglePlugSwitch?.invoke(target) },
+                )
+                Spacer(Modifier.width(6.dp))
                 LockButton(locked = locked, onToggle = onToggleLock)
                 Spacer(Modifier.width(6.dp))
                 FullscreenButton(fullscreen = false, onToggle = onFullscreen)
