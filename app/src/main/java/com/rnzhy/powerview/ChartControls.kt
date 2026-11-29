@@ -323,59 +323,73 @@ fun IntervalPickerButton(
 // 40MB 的 extended 包，所以用 Canvas 画。
 
 /**
- * 锁图标。
+ * 锁图标（v2.2.7 重绘）。
  *
  * **状态语义要和按钮一致**：没锁定 = 解锁，锁定后 = 闭合。
  *
- * 两种状态**锁梁都水平居中在锁体正上方**（早先解锁态把锁梁右移到 0.66w，
- * 右腿跑到锁体外面去了，看起来整个上半圆和锁体错开——用户报的就是这个）：
- * - 锁定：锁梁半圆的**弦线抬到锁体顶边之上**，只有两条腿插进锁体，完全闭合；
- * - 解锁：锁梁整体再抬高，**只留右腿**落到锁体，左侧空出缺口——一眼看出没锁上。
+ * 比例由用户逐轮挑定：**锁体高 = 画布 0.50**（这个大小"刚刚好"），
+ * **锁梁高 = 锁体高 × 0.62**。早先锁梁占 0.80 倍锁体，用户反馈"锁梁太高、
+ * 不协调"；再早几版还把半圆圆心压在锁体顶边上，圆头笔画外鼓半个线宽后
+ * 整个上半圆糊进锁体里。现在两者之间有明确的间隙，只靠两条腿相连。
  *
- * 弦线（半圆两端点连线）必须比锁体顶边高出一截：早先圆心就落在顶边上，
- * 半圆的整条下沿和锁体顶边重合，加上圆头笔画往外鼓半个线宽，看起来
- * "上半圆埋进了锁体里"（用户反馈）。现在留出约 0.06h 的间隙，只靠两条腿相连。
+ * 两种状态**锁梁都水平居中在锁体正上方**（早先解锁态把锁梁右移到 0.66w，
+ * 右腿跑到锁体外面去了——用户报的就是这个）：
+ * - 锁定：两条腿都插进锁体 = 闭合；
+ * - 解锁：锁梁整体上抬，**只留右腿**接地，左侧空出缺口——一眼看出没锁上。
+ *
+ * 竖向上锁体+锁梁整体居中，锁体底边落在 0.95h 附近，视觉重心不偏。
  */
 private fun DrawScope.lockIcon(color: Color, locked: Boolean, size: Size) {
     val w = size.width
     val h = size.height
-    val stroke = w * 0.10f
-    // 锁体（顶边 0.52h，比原来略低，给锁梁留出可见的腿）
+    val stroke = w * 0.085f
+
+    // ---- 纵向布局：锁体高固定，锁梁高 = 锁体高 × 0.62，两者合计后整体居中 ----
+    val bodyH = 0.50f                      // 锁体高（画布比例）——用户挑定的"刚刚好"尺寸
+    val shackleH = bodyH * 0.62f           // 锁梁高
+    val totalH = bodyH + shackleH
+    val top = (1f - totalH) / 2f           // 整体垂直居中
+    val bodyTop = top + shackleH
+    val bodyBottom = bodyTop + bodyH
+
+    // 锁体：宽 0.64w（x 0.18..0.82），圆角 0.09w
     drawRoundRect(
         color = color,
-        topLeft = Offset(w * 0.2f, h * 0.52f),
-        size = Size(w * 0.6f, h * 0.38f),
-        cornerRadius = CornerRadius(w * 0.1f),
+        topLeft = Offset(w * 0.18f, h * bodyTop),
+        size = Size(w * 0.64f, h * bodyH),
+        cornerRadius = CornerRadius(w * 0.09f),
         style = Stroke(width = stroke, cap = StrokeCap.Round),
     )
-    // 锁梁半径与横向位置：两种状态一致，只有高度和"几条腿"不同
+
+    // 锁梁：圆心 (0.5w, 顶端 + r)，半径受锁梁高约束
     val cx = w * 0.5f
-    val r = w * 0.15f
-    // 半圆圆心 y（= 弦线高度）。锁体顶边在 0.52h，圆头笔画还会往外鼓半个线宽，
-    // 所以弦线必须明显高于顶边：锁定态 0.30h（与顶边留出 0.22h 的净空，腿清晰
-    // 可见），解锁态再抬到 0.22h。早先圆心压在 0.5h 上，半圆下沿与锁体顶边
-    // 重合，加上笔画外鼓，看起来"上半圆埋进锁体里"（用户反馈）。
-    val arcCy = if (locked) h * 0.30f else h * 0.22f
+    val r = minOf(w * 0.19f, h * shackleH * 0.98f)
+    val arcCy = h * top + r
+    // 解锁态整体上抬，让右腿之外的部分离开锁体
+    val lift = if (locked) 0f else h * 0.07f
+    val cy = arcCy - lift
+
     drawArc(
         color = color,
         startAngle = 180f,
         sweepAngle = 180f,
         useCenter = false,
-        topLeft = Offset(cx - r, arcCy - r),
+        topLeft = Offset(cx - r, cy - r),
         size = Size(r * 2f, r * 2f),
         style = Stroke(width = stroke, cap = StrokeCap.Round),
     )
-    // 腿从弦线画到锁体内部（0.58h）：顶边以上那段是可见的锁梁，
-    // 插进去的部分被锁体轮廓"吞掉"，视觉上就是锁梁穿过顶边，不会悬在半空
-    val legBottom = h * 0.58f
+
+    // 腿画到锁体内部一点（顶边 + 0.03），露在外面那段就是可见的锁梁，
+    // 插进去的部分被锁体轮廓吞掉，视觉上锁梁穿过顶边而不是悬在半空
+    val legBottom = h * (bodyTop + 0.03f)
     drawLine(
-        color, Offset(cx + r, arcCy), Offset(cx + r, legBottom),
+        color, Offset(cx + r, cy), Offset(cx + r, legBottom),
         strokeWidth = stroke, cap = StrokeCap.Round,
     )
     if (locked) {
-        // 左腿也只在上锁时才有：两条腿都插进锁体 = 闭合
+        // 左腿只在上锁时才有：两条腿都插进锁体 = 闭合
         drawLine(
-            color, Offset(cx - r, arcCy), Offset(cx - r, legBottom),
+            color, Offset(cx - r, cy), Offset(cx - r, legBottom),
             strokeWidth = stroke, cap = StrokeCap.Round,
         )
     }

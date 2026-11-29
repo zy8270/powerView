@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -679,31 +680,18 @@ fun PowerScreen(
 }
 
 /**
- * 列表全屏页：纵向铺满整屏的表格。
+ * 列表全屏页：纵向铺满表格区域。
  *
- * 不转横屏——表格是纵向长条数据，竖屏能一次看到更多行；只隐藏系统栏、
- * 铺满整屏，右上角给一个返回 v 标。系统返回键同样退出。
+ * 不转横屏——表格是纵向长条数据，竖屏能一次看到更多行。
+ * **不隐藏系统栏**（用户要求：列表全屏时把通知栏的位置让出来）：状态栏保持可见，
+ * 内容通过 statusBarsPadding 让开它，所以返回 v 标和表头不会被通知栏/挖孔挡住。
+ * 系统返回键同样退出。
  */
 @Composable
 private fun ListFullscreen(
     onExit: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val activity = LocalContext.current as? android.app.Activity
-    val view = androidx.compose.ui.platform.LocalView.current
-
-    androidx.compose.runtime.DisposableEffect(Unit) {
-        val controller = activity?.window?.let {
-            androidx.core.view.WindowCompat.getInsetsController(it, view)
-        }
-        controller?.systemBarsBehavior =
-            androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller?.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
-        onDispose {
-            controller?.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
-        }
-    }
-
     androidx.activity.compose.BackHandler(enabled = true) { onExit() }
 
     Box(
@@ -719,8 +707,9 @@ private fun ListFullscreen(
         Column(
             Modifier
                 .fillMaxSize()
-                // 顶部只留很小的余量：返回 v 标已经挪进表格表头里了，
-                // 不再单独占一行压在屏幕最上沿（那里的点击容易被状态栏/挖孔吃掉）。
+                // 让开状态栏与导航栏：系统栏保持可见，内容不钻到它们底下
+                .statusBarsPadding()
+                .navigationBarsPadding()
                 .padding(start = 6.dp, top = 2.dp, end = 6.dp, bottom = 4.dp),
         ) {
             Box(Modifier.weight(1f).fillMaxWidth()) { content() }
