@@ -73,6 +73,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -146,6 +147,21 @@ private fun snapIntoData(
         else -> right.first
     }
     return (now - targetEnd).coerceAtLeast(0L)
+}
+
+/**
+ * 设备选择器里切换某台设备的记录开关后，同步保活状态。
+ *
+ * 全部数据源都关掉 → 撤掉心跳闹钟/Job，APP 被杀掉不再自动拉起（省电，用户要求）；
+ * 重新打开任意一个 → 把保活排回去。`userStopped` 不受影响（那是通知栏「停止」的临时标记）。
+ */
+private fun syncKeepAliveAfterToggle(context: Context) {
+    if (PowerKeepAlive.shouldBeRunning(context)) {
+        PowerKeepAlive.scheduleHeartbeat(context)
+        PowerKeepAlive.scheduleJob(context)
+    } else {
+        PowerKeepAlive.cancelAll(context)
+    }
 }
 
 /** 列表分页大小：首屏一批，之后每滑到底部追加一批。 */
@@ -446,27 +462,6 @@ fun PowerScreen(
                     onAccountClick = onOpenAccount,
                     // accountVersion 参与 key 语义：登录/登出后 accountActive 才会刷新
                     accountActive = accountVersion >= 0 && MiAccount.loggedIn(),
-                    // 记录开关：青色=记录中，红色=已停止；等价于通知栏的停止按钮，
-                    // 但停下来之后还能从这里重新开始（通知栏停了就没有启动入口了）
-                    recording = running,
-                    onToggleRecording = {
-                        val context = ctx
-                        if (running) {
-                            // 停止：与服务里的「停止」完全一致，同时撤掉保活，
-                            // 这样用户手动停止后系统可以正常回收、不会自动拉起
-                            ChargingPowerService.stop(context)
-                            PowerKeepAlive.cancelAll(context)
-                            Prefs.setUserStopped(true)
-                        } else {
-                            // 开始：恢复保活（用户没关极致保活开关时）
-                            Prefs.setUserStopped(false)
-                            runCatching { ChargingPowerService.start(context) }
-                            if (Prefs.settings.value.keepAlive) {
-                                PowerKeepAlive.scheduleHeartbeat(context)
-                                PowerKeepAlive.scheduleJob(context)
-                            }
-                        }
-                    },
                 )
 
                 // 列表模式下不能套 verticalScroll：列表自身要占满剩余高度，
@@ -507,23 +502,25 @@ fun PowerScreen(
                     // 点开列出全部数据源（本机电池 + 各插座），多设备时也能放下。
                     // 标题栏只写「功率计」，设备选择留在这里（用户要求改回原位）。
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (plugDevices.isNotEmpty()) {
-                            SourceDropdown(
-                                label = activePlug?.let { it.name.ifEmpty { it.model } } ?: "本机电池",
-                                plugs = plugDevices,
-                                liveMap = plugLiveMap,
-                                selectedDid = activePlug?.did ?: "",
-                                onSelect = { did -> Prefs.setMiActiveDid(did) },
-                            )
-                        } else {
-                            Text(
-                                text = "充电功率记录",
-                                color = CodeColors.Text,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                            )
-                        }
+                        // 下拉**始终渲染**：记录开关现在住在里面，没有插座时也要能
+                        // 单独开关本机电池的记录（只显示「本机电池」一行）。
+                        SourceDropdown(
+                            label = activePlug?.let { it.name.ifEmpty { it.model } } ?: "本机电池",
+                            plugs = plugDevices,
+                            liveMap = plugLiveMap,
+                            selectedDid = activePlug?.did ?: "",
+                            onSelect = { did -> Prefs.setMiActiveDid(did) },
+                            batteryRecording = settings.recordBattery,
+                            isPlugRecording = { did -> did !in settings.disabledPlugs },
+                            onToggleBattery = {
+                                Prefs.setRecordBattery(!settings.recordBattery)
+                                syncKeepAliveAfterToggle(ctx)
+                            },
+                            onTogglePlug = { did ->
+                                Prefs.setPlugRecording(did, did in settings.disabledPlugs)
+                                syncKeepAliveAfterToggle(ctx)
+                            },
+                        )
                         Spacer(Modifier.weight(1f))
                         SegmentedToggle(
                             options = listOf("曲线", "列表"),
@@ -1007,15 +1004,47 @@ private fun SourceDropdown(
     liveMap: Map<String, PlugLive>,
     selectedDid: String,
     onSelect: (String) -> Unit,
+    /** 本机电池是否在记录。 */
+    batteryRecording: Boolean,
+    /** 某台插座是否在记录。 */
+    isPlugRecording: (String) -> Boolean,
+    onToggleBattery: () -> Unit,
+    onTogglePlug: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     var anchorSize by remember { mutableStateOf(IntSize.Zero) }
     val radius = 8.dp
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val measurer = rememberTextMeasurer()
+    val nameStyle = remember {
+        TextStyle(fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+    }
+    val pillTextStyle = remember { TextStyle(fontSize = 11.sp) }
+
+    // 展开后的宽度：必须放得下「状态点 + 设备名 + 右侧记录胶囊」。
+    // 收起时回到按钮自身宽度（用户要求：不够宽就按实际情况加宽，收起时恢复）。
+    val expandedWidthDp = remember(plugs, anchorSize.width, density) {
+        // 胶囊宽度 = 点 6 + 间距 4 + 文字 + 左右内边距 16
+        val pillText = maxOf(
+            measurer.measure("记录中", pillTextStyle).size.width,
+            measurer.measure("已停止", pillTextStyle).size.width,
+        )
+        val pillW = with(density) { pillText.toDp() } + 26.dp
+        // 行内容 = 状态点 7 + 间距 7 + 设备名，再加左右内边距与胶囊之间的间隔
+        val widestName = (plugs.map { it.name.ifEmpty { it.model } } + "本机电池")
+            .maxOfOrNull { measurer.measure(it, nameStyle).size.width } ?: 0
+        // 左边距 10 + 点 7 + 点后 7 + 名字 + 间隔 12 + 胶囊 + 右边距 8
+        val rowW = with(density) { widestName.toDp() } + 14.dp + pillW + 49.dp
+        val anchorW = with(density) { anchorSize.width.toDp() }
+        maxOf(anchorW, rowW)
+    }
 
     Box {
         Row(
             Modifier
                 .onGloballyPositioned { coords -> anchorSize = coords.size }
+                // 展开时按加宽后的宽度排版，收起立刻恢复原始宽度
+                .then(if (expanded) Modifier.width(expandedWidthDp) else Modifier)
                 // 展开时下圆角归零，和面板无缝拼接
                 .clip(
                     RoundedCornerShape(
@@ -1041,7 +1070,12 @@ private fun SourceDropdown(
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
-                modifier = Modifier.widthIn(max = 150.dp),
+                // 展开时把剩余宽度都让给设备名，让按钮和面板严格等宽
+                modifier = if (expanded) {
+                    Modifier.weight(1f)
+                } else {
+                    Modifier.widthIn(max = 150.dp)
+                },
             )
             Icon(
                 imageVector = Icons.Filled.ArrowDropDown,
@@ -1067,10 +1101,8 @@ private fun SourceDropdown(
             ) {
                 Column(
                     Modifier
-                        // 与按钮**等宽**，只有下圆角
-                        .width(with(androidx.compose.ui.platform.LocalDensity.current) {
-                            anchorSize.width.toDp()
-                        })
+                        // 与（已加宽的）按钮**等宽**，只有下圆角
+                        .width(expandedWidthDp)
                         .clip(
                             RoundedCornerShape(
                                 topStart = 0.dp,
@@ -1084,6 +1116,8 @@ private fun SourceDropdown(
                     MenuRow(
                         text = "本机电池",
                         selected = selectedDid.isEmpty(),
+                        recording = batteryRecording,
+                        onToggleRecording = onToggleBattery,
                         onClick = {
                             expanded = false
                             onSelect("")
@@ -1096,6 +1130,8 @@ private fun SourceDropdown(
                             selected = plug.did == selectedDid,
                             dotColor = if (online) CodeColors.Charging
                             else CodeColors.TextDim.copy(alpha = 0.5f),
+                            recording = isPlugRecording(plug.did),
+                            onToggleRecording = { onTogglePlug(plug.did) },
                             onClick = {
                                 expanded = false
                                 onSelect(plug.did)
@@ -1109,13 +1145,21 @@ private fun SourceDropdown(
     }
 }
 
-/** 数据源面板里的一行。 */
+/**
+ * 数据源面板里的一行：左侧设备名（点了切换曲线数据源），
+ * 右侧是这台设备自己的**记录开关胶囊**（点了只切记录，不切换数据源）。
+ *
+ * 关掉某台设备的记录后就不再对外发网络请求，所以这个胶囊就是省电开关；
+ * 它只表达这台设备，不再是全局开关（全局那套已挪到通知栏「停止」）。
+ */
 @Composable
 private fun MenuRow(
     text: String,
     selected: Boolean,
     onClick: () -> Unit,
     dotColor: Color? = null,
+    recording: Boolean = true,
+    onToggleRecording: (() -> Unit)? = null,
 ) {
     Row(
         Modifier
@@ -1125,7 +1169,7 @@ private fun MenuRow(
                 interactionSource = remember { MutableInteractionSource() },
                 onClick = onClick,
             )
-            .padding(horizontal = 10.dp, vertical = 9.dp),
+            .padding(start = 10.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (dotColor != null) {
@@ -1142,7 +1186,12 @@ private fun MenuRow(
             color = if (selected) CodeColors.Accent else CodeColors.Text,
             fontSize = 12.5.sp,
             maxLines = 1,
+            modifier = Modifier.weight(1f),
         )
+        if (onToggleRecording != null) {
+            Spacer(Modifier.width(12.dp))
+            RecordingPill(recording = recording, onToggle = onToggleRecording)
+        }
     }
 }
 

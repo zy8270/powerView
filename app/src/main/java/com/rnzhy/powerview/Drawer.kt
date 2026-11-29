@@ -156,8 +156,9 @@ fun RightSideDrawer(
  *
  * 标题右侧可带一个小标签 [titleTag]：插座源用来显示采样通道
  * （LAN / 云端 / 离线），按通道配色。
- * 齿轮左边还有一个记录开关（[RecordingPill]）：记录中青绿「● 记录中」、已停止红色「■ 已停止」，
- * 点击在开始/停止之间切换——等价于通知栏的停止按钮，但补上了「重新开始」的入口。
+ *
+ * **顶栏不再有记录开关**（v2.3.1）：记录开关下沉到「设备：xx ▾」面板里，
+ * 每台设备一行、各自右对齐，可以单独开关；全部关掉时保活会临时屏蔽。
  */
 @Composable
 fun PowerTopBar(
@@ -166,8 +167,6 @@ fun PowerTopBar(
     onAccountClick: () -> Unit,
     accountActive: Boolean,
     modifier: Modifier = Modifier,
-    recording: Boolean = true,
-    onToggleRecording: () -> Unit = {},
     titleTag: String? = null,
     titleTagColor: Color = CodeColors.TextDim,
 ) {
@@ -222,12 +221,7 @@ fun PowerTopBar(
                 modifier = Modifier.size(22.dp),
             )
         }
-        // 记录开关（文字胶囊）在齿轮左边
-        RecordingPill(
-            recording = recording,
-            onToggle = onToggleRecording,
-            modifier = Modifier.align(Alignment.CenterEnd).padding(end = 44.dp),
-        )
+        // 记录开关已下沉到「设备：xx ▾」面板（v2.3.1），顶栏只留齿轮
         Box(
             Modifier
                 .align(Alignment.CenterEnd)

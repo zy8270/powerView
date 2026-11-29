@@ -148,6 +148,20 @@ data class AppSettings(
     val userStopped: Boolean = false,
     /** 当前曲线数据源："" = 本机电池，否则为插座 did。 */
     val miActiveDid: String = "",
+    /**
+     * 本机电池是否记录。
+     *
+     * 每次冷启动都会被强制置 true（用户要求：app 每次启动都默认开启本机电池的记录）；
+     * 运行中可以单独关掉，关掉后只停落盘，不影响界面上的实时数字。
+     */
+    val recordBattery: Boolean = true,
+    /**
+     * **被用户关掉记录**的插座 did 集合（存"关闭"而不是"开启"，
+     * 这样新发现的插座默认就是开启的，不需要额外迁移逻辑）。
+     *
+     * 关掉的插座不再发起任何网络请求（省电），但记录文件保留。
+     */
+    val disabledPlugs: Set<String> = emptySet(),
 )
 
 /**
@@ -177,6 +191,8 @@ object Prefs {
     private const val KEY_LIST_INTERVAL = "list_interval_ms"
     private const val KEY_USER_STOPPED = "user_stopped"
     private const val KEY_MI_ACTIVE = "mi_active_did"
+    private const val KEY_RECORD_BATTERY = "record_battery"
+    private const val KEY_DISABLED_PLUGS = "disabled_plugs"
 
     @Volatile
     private var appContext: Context? = null
@@ -250,6 +266,32 @@ object Prefs {
     /** 切换曲线数据源（"" = 本机电池）。 */
     fun setMiActiveDid(did: String) = update { it.copy(miActiveDid = did) }
 
+    /** 本机电池记录开关。 */
+    fun setRecordBattery(enabled: Boolean) = update { it.copy(recordBattery = enabled) }
+
+    /** 某台插座是否在记录（默认开启）。 */
+    fun isPlugRecording(did: String): Boolean = did !in _settings.value.disabledPlugs
+
+    /** 设置某台插座的记录开关。 */
+    fun setPlugRecording(did: String, recording: Boolean) = update { current ->
+        val next = if (recording) current.disabledPlugs - did else current.disabledPlugs + did
+        current.copy(disabledPlugs = next)
+    }
+
+    /** 是否**所有**数据源都被关掉了记录（此时要临时屏蔽极致保活）。 */
+    fun allSourcesStopped(): Boolean {
+        val s = _settings.value
+        return !s.recordBattery && s.disabledPlugs.containsAll(PlugManager.devices.value.map { it.did })
+    }
+
+    /** 一键全关：本机电池 + 全部插座。 */
+    fun stopAllRecording() = update {
+        it.copy(recordBattery = false, disabledPlugs = PlugManager.devices.value.map { d -> d.did }.toSet())
+    }
+
+    /** 一键全开：本机电池 + 全部插座。 */
+    fun startAllRecording() = update { it.copy(recordBattery = true, disabledPlugs = emptySet()) }
+
     private fun update(persist: Boolean = true, transform: (AppSettings) -> AppSettings) {
         val next = transform(_settings.value)
         if (next == _settings.value) return
@@ -275,6 +317,8 @@ object Prefs {
             putLong(KEY_LIST_INTERVAL, next.listIntervalMs)
             putBoolean(KEY_USER_STOPPED, next.userStopped)
             putString(KEY_MI_ACTIVE, next.miActiveDid)
+            putBoolean(KEY_RECORD_BATTERY, next.recordBattery)
+            putStringSet(KEY_DISABLED_PLUGS, next.disabledPlugs)
         }
     }
 
@@ -318,6 +362,8 @@ object Prefs {
             showDebugPanel = p.getBoolean(KEY_SHOW_DEBUG, true),
             userStopped = p.getBoolean(KEY_USER_STOPPED, false),
             miActiveDid = p.getString(KEY_MI_ACTIVE, "") ?: "",
+            recordBattery = p.getBoolean(KEY_RECORD_BATTERY, true),
+            disabledPlugs = p.getStringSet(KEY_DISABLED_PLUGS, null)?.toSet() ?: emptySet(),
         )
     }
 }

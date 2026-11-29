@@ -101,11 +101,20 @@ object PowerKeepAlive {
         )
     }
 
-    /** 服务是否应该处于运行状态（用户没有主动停止）。 */
+    /** 服务是否应该处于运行状态（用户没有主动停止，且至少还有一个数据源在记录）。 */
     fun shouldBeRunning(context: Context): Boolean {
         Prefs.init(context)
+        PlugManager.init(context)
         val settings = Prefs.settings.value
-        return settings.keepAlive && !settings.userStopped
+        if (settings.userStopped) return false
+        // 所有数据源的记录都关掉时**临时屏蔽保活**：没有东西要记了，
+        // 让系统正常回收进程，APP 被杀掉也不再自动拉起（用户要求）。
+        if (!settings.recordBattery &&
+            settings.disabledPlugs.containsAll(PlugManager.devices.value.map { it.did })
+        ) {
+            return false
+        }
+        return settings.keepAlive
     }
 }
 

@@ -140,11 +140,20 @@ object PlugManager {
             val started = System.currentTimeMillis()
             for (device in _devices.value) {
                 if (!scope.isActive) break
+                // 用户关掉了这台设备的记录：**完全不发网络请求**（省电的关键），
+                // 但保留它的记录文件与设备清单，重新打开立刻恢复采样。
+                if (!Prefs.isPlugRecording(device.did)) continue
                 sampleOnce(device)
             }
             val interval = Prefs.settings.value.sampleRate.intervalMs
             val elapsed = System.currentTimeMillis() - started
-            delay((interval - elapsed).coerceAtLeast(100))
+            // 全关时不要把循环退化成 100ms 空转
+            val sleep = if (_devices.value.none { Prefs.isPlugRecording(it.did) }) {
+                interval.coerceAtLeast(1_000L)
+            } else {
+                (interval - elapsed).coerceAtLeast(100)
+            }
+            delay(sleep)
         }
     }
 

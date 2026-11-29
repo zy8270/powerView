@@ -56,9 +56,14 @@ class MainActivity : ComponentActivity() {
             isAppearanceLightNavigationBars = false
         }
 
-        // 每次**冷启动**都默认开始记录，并把保活恢复起来（用户关了「极致保活」开关则不恢复）。
-        // 用户点停止后 userStopped=true，进程被杀期间不会被拉起；重新打开 App 才继续记。
+        // 每次**冷启动**都恢复记录状态（用户要求：app 每次启动都默认开启本机电池的记录，
+        // 其他设备参照用户之前的设置）：
+        // - 本机电池强制开启；
+        // - 插座保留各自保存的开关（disabledPlugs 里的是用户关掉的）；
+        // - userStopped 清掉，保活重新生效（用户关了「极致保活」开关则不恢复）。
+        // 通知栏「停止」只做临时屏蔽，下次打开 App 就恢复到这里的状态。
         Prefs.setUserStopped(false)
+        Prefs.setRecordBattery(true)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
@@ -181,10 +186,13 @@ class MainActivity : ComponentActivity() {
         PowerRecorder.init(this)
         Prefs.setUserStopped(false)
         runCatching { ChargingPowerService.start(this) }
-        // 保活只在用户没有关掉开关时才恢复
-        if (Prefs.settings.value.keepAlive) {
+        // 保活只在「开关打开」且「至少还有一个数据源在记录」时恢复；
+        // 全关时临时屏蔽，APP 被杀掉不再自动拉起（用户要求）。
+        if (PowerKeepAlive.shouldBeRunning(this)) {
             PowerKeepAlive.scheduleHeartbeat(this)
             PowerKeepAlive.scheduleJob(this)
+        } else {
+            PowerKeepAlive.cancelAll(this)
         }
     }
 }

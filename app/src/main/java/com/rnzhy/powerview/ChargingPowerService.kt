@@ -110,7 +110,10 @@ class ChargingPowerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopEverything()
+            // 通知栏「停止」= 一键关闭所有设备的记录 + 临时屏蔽极致保活 + 退出 App。
+            // 下次启动 App 时 MainActivity 会把状态恢复回来（本机电池重新开启，
+            // 插座按各自保存的开关），所以这里是"临时"而不是永久设置。
+            stopAllAndExit()
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_TOGGLE_OVERLAY) {
@@ -134,6 +137,8 @@ class ChargingPowerService : Service() {
             } else {
                 Prefs.setOverlayEnabled(enable)
             }
+            // 磁贴（如果用户加到控制中心）同步激活/未激活状态
+            OverlayTileService.requestUpdate(this)
             // 立刻刷新通知上的按钮文案，不用等下一次采样
             lastNotificationText = ""
             updateNotification(PowerState.info.value)
@@ -203,8 +208,10 @@ class ChargingPowerService : Service() {
         val info = BatteryPowerReader.readPowerInfo(this)
         PowerState.update(info)
         if (info == null) return null
-        // 记录始终开启（不限时长、按天切分），设置里不再提供开关
-        PowerRecorder.add(info)
+        // 本机电池的记录开关：关掉只停落盘，实时数字/悬浮窗照常刷新
+        if (Prefs.settings.value.recordBattery) {
+            PowerRecorder.add(info)
+        }
         val now = SystemClock.elapsedRealtime()
         if (now - lastNotify >= NOTIFY_UPDATE_MS) {
             lastNotify = now
@@ -496,5 +503,27 @@ class ChargingPowerService : Service() {
         PowerRecorder.flush()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    /**
+     * 通知栏「停止」的完整动作：一键关闭所有设备的记录 + 临时屏蔽保活 + **退出 App**。
+     *
+     * 退出用 `removeTask` 把任务从最近任务里摘掉（用户要求"退出app"）；
+     * 状态不写死——下次打开 App 时 MainActivity 会恢复默认（本机电池开、
+     * 插座按各自保存的开关），所以这里只是临时屏蔽。
+     */
+    private fun stopAllAndExit() {
+        Prefs.stopAllRecording()
+        Prefs.setUserStopped(true)
+        stopEverything()
+        // 关掉界面：如果 App 正在前台，把任务栈移除；不在前台时这步是无害的
+        runCatching {
+            val am = getSystemService(android.app.ActivityManager::class.java)
+            am?.appTasks?.forEach { task ->
+                if (task.taskInfo.baseIntent.component?.packageName == packageName) {
+                    task.finishAndRemoveTask()
+                }
+            }
+        }
     }
 }
