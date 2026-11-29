@@ -207,6 +207,14 @@ fun PowerScreen(
     onEnterAod: () -> Unit,
     onOpenAccount: () -> Unit,
     modifier: Modifier = Modifier,
+    /**
+     * 首页曲线是否被别的全屏页盖住（伪息屏 / 小米账号页）。
+     *
+     * 这些页面**不是**铺满可点击区域的全屏遮罩（账号页下半部是空的），
+     * 点空白处会穿透到下面的曲线：会弹出读数气泡，而气泡是独立窗口的 Popup，
+     * 直接飘在登录页上面。所以由 MainActivity 告诉这里"别响应手势"。
+     */
+    chartObscured: Boolean = false,
 ) {
     val ctx = LocalContext.current
     val settings by Prefs.settings.collectAsState()
@@ -264,6 +272,11 @@ fun PowerScreen(
     var fullscreen by remember { mutableStateOf(false) }
     // 列表视图的全屏（纵向铺满整屏的表格，不转横屏）
     var listFullscreen by remember { mutableStateOf(false) }
+
+    // 首页曲线是否还能响应手势/弹气泡：被全屏页（伪息屏/账号页）盖住，
+    // 或抽屉/横屏全屏/列表全屏打开时都不行。气泡是 Popup（独立窗口），
+    // 不受上层 Compose 内容遮挡，只能在源头禁掉。
+    val chartInteractive = !chartObscured && !drawerOpen && !fullscreen && !listFullscreen
     // 每次用户操作（拖动/缩放）自增，用来重启"自动回到实时"的倒计时
     var interactionTick by remember { mutableIntStateOf(0) }
 
@@ -561,6 +574,7 @@ fun PowerScreen(
                                 metricCandidates = Metric.Togglable.filter { it in supported },
                                 recordedText = "已记录${formatSpan(chartData.spanMinutes)}",
                                 plugSource = activePlug != null,
+                                interactive = chartInteractive,
                                 plugSwitchOn = plugLive?.switchOn,
                                 plugSwitching = plugSwitching,
                                 onTogglePlugSwitch = togglePlugSwitch,
@@ -1232,6 +1246,8 @@ private fun ChartCard(
     onWindowSelect: (Long) -> Unit,
     onGesture: (ChartGesture) -> Unit,
     hint: String,
+    /** 曲线是否响应手势/弹气泡（被别的页面盖住时置 false）。 */
+    interactive: Boolean = true,
     /** 插座开关状态（null = 未知/非插座源），供控制条上的通断电按钮用。 */
     plugSwitchOn: Boolean? = null,
     /** 通断电指令下发中：按钮显示转圈并禁用点击。 */
@@ -1295,6 +1311,7 @@ private fun ChartCard(
                 modifier = Modifier.fillMaxWidth(),
                 plugSource = plugSource,
                 hint = hint,
+                interactive = interactive,
             )
             Spacer(Modifier.height(10.dp))
             // 指标勾选 + 当前值：功率常驻不在此列，可勾选电量/电压/电流/温度
@@ -1720,6 +1737,9 @@ private fun SettingsPanel(
     var showDatePicker by remember { mutableStateOf(false) }
     var showAutoRestorePicker by remember { mutableStateOf(false) }
     var permissionDialog by remember { mutableStateOf<OverlayPermissionCase?>(null) }
+    // 「检查更新」手动入口：检查中禁用重复点击
+    var checkingUpdate by remember { mutableStateOf(false) }
+    val currentVersion = remember(context) { appVersionName(context) }
 
     // 数据导出：导出中置位后按钮文字变「导出中…」；旧系统需要存储权限
     val exportScale = remember(settings.dualCell, settings.currentUnitMa) {
@@ -1961,6 +1981,39 @@ private fun SettingsPanel(
                 )
                 HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
                 ActionRow(
+                    title = "检查更新",
+                    subtitle = if (checkingUpdate) {
+                        "正在查询 GitHub Release…"
+                    } else {
+                        "当前 v$currentVersion，每天自动检查一次"
+                    },
+                    actionText = if (checkingUpdate) "检查中…" else "检查",
+                    onClick = {
+                        if (checkingUpdate) return@ActionRow
+                        checkingUpdate = true
+                        scope.launch {
+                            val info = UpdateChecker.checkNow(context, currentVersion)
+                            checkingUpdate = false
+                            if (info == null) {
+                                Toast.makeText(context, "检查失败，请稍后重试", Toast.LENGTH_SHORT).show()
+                            } else if (UpdateChecker.isNewer(info.version, currentVersion)) {
+                                Toast.makeText(
+                                    context,
+                                    "发现新版本 v${info.version}，点底部提示可查看",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    "已是最新版本 v$currentVersion",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }
+                    },
+                )
+                HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+                ActionRow(
                     title = "清除数据",
                     subtitle = "删除已记录的曲线，不可恢复",
                     actionText = "清除",
@@ -1986,32 +2039,72 @@ private fun SettingsPanel(
     // ---------------- 常驻署名 ----------------
     // 白字、压成一排、空格分隔、英文括号、不带日期（用户要求）。
     // 放在滚动区之外，翻设置项时它不会跟着滚走；点击直达 GitHub 仓库主页。
+    // 有新版本时这行换成更新提示（红点 + 版本号），点击直接打开 Release 页。
     HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
-    Text(
-        text = "powerView v${appVersionName(context)} (${appVersionCode(context)}) " +
-            "Rnzhy MIT",
-        color = Color.White,
-        fontSize = 10.sp,
-        fontFamily = FontFamily.Monospace,
-        maxLines = 1,
-        softWrap = false,
-        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-        modifier = Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
-            .clickable(
-                indication = null,
-                interactionSource = remember { MutableInteractionSource() },
-                onClick = {
-                    runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(POWERVIEW_REPO_URL))
-                        )
-                    }
-                },
+    val updateInfo by UpdateChecker.update.collectAsState()
+    val update = updateInfo
+    if (update != null) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() },
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.url)))
+                        }
+                    },
+                )
+                .padding(vertical = 10.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(CodeColors.Discharging),
             )
-            .padding(vertical = 10.dp),
-    )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "发现新版本 v${update.version}，点击查看更新",
+                color = CodeColors.Constant,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            )
+        }
+    } else {
+        Text(
+            text = "powerView v${appVersionName(context)} (${appVersionCode(context)}) " +
+                "Rnzhy MIT",
+            color = Color.White,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            softWrap = false,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() },
+                    onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(POWERVIEW_REPO_URL))
+                            )
+                        }
+                    },
+                )
+                .padding(vertical = 10.dp),
+        )
+    }
     }
 
     if (showMaHint) {
@@ -2201,12 +2294,12 @@ private fun openOverlaySettings(context: Context) {
 }
 
 /** versionCode 运行时读取，随版本自增；署名里用于标记构建。 */
-private fun appVersionCode(context: Context): Long = runCatching {
+internal fun appVersionCode(context: Context): Long = runCatching {
     context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
 }.getOrDefault(0L)
 
 /** versionName 运行时读取（如 2.0.0）。 */
-private fun appVersionName(context: Context): String = runCatching {
+internal fun appVersionName(context: Context): String = runCatching {
     context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
 }.getOrDefault("")
 

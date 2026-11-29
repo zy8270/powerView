@@ -159,6 +159,14 @@ fun PowerChart(
     onInspect: (PowerSample?) -> Unit = {},
     /** 底部中间的提示文案（由外部按"自动恢复"设置生成）。 */
     hint: String = "← 拖动查看历史 · 双指缩放 →",
+    /**
+     * 是否响应手势 / 弹气泡。
+     *
+     * 被非曲线界面（登录页、账号页、设置抽屉、伪息屏）盖住时必须置 false：
+     * 那些页面没有铺满可点击区域，点空白处会**穿透**到下面的曲线，
+     * 而且气泡是独立窗口的 Popup，会直接盖在登录页上面。
+     */
+    interactive: Boolean = true,
 ) {
     val latestSample by rememberUpdatedState(samples.lastOrNull())
     val currentOnGesture by rememberUpdatedState(onGesture)
@@ -167,6 +175,7 @@ fun PowerChart(
     val tapSamples by rememberUpdatedState(samples)
     val currentLocked by rememberUpdatedState(locked)
     val currentWindowMs by rememberUpdatedState(windowMs)
+    val currentInteractive by rememberUpdatedState(interactive)
 
     // 读数气泡：坐标是样本在绘图区里的真实位置，虚线十字从这里画出去
     var bubble by remember { mutableStateOf<BubbleState?>(null) }
@@ -187,6 +196,15 @@ fun PowerChart(
     // 锁定状态变化时清掉残留气泡（解锁后不该还挂着定格气泡）
     LaunchedEffect(locked) {
         if (!locked) {
+            bubble = null
+            currentOnInspect(null)
+        }
+    }
+
+    // 被非曲线界面盖住时立刻收掉气泡：Popup 是独立窗口，不受上层 Compose 内容遮挡，
+    // 不收掉会直接飘在登录页/设置抽屉上面。
+    LaunchedEffect(interactive) {
+        if (!interactive) {
             bubble = null
             currentOnInspect(null)
         }
@@ -325,6 +343,17 @@ fun PowerChart(
                         // 互相抢事件，做不到"第二根手指落下就改成缩放"。
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
+                            // 被别的页面盖住（登录页 / 账号页 / 抽屉 / 伪息屏）：
+                            // 这些页面没铺满可点击区域，点空白处会穿透到这里。
+                            // 此时既不弹气泡也不平移，只等手指抬起，事件不消费，
+                            // 页面滚动仍然照常工作。
+                            if (!currentInteractive) {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    if (event.changes.none { it.pressed }) break
+                                }
+                                return@awaitEachGesture
+                            }
                             val downX = down.position.x
                             val downY = down.position.y
                             var lastX = downX

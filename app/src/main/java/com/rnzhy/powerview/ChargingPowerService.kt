@@ -46,6 +46,8 @@ class ChargingPowerService : Service() {
 
         const val ACTION_START = "com.rnzhy.powerview.action.START"
         const val ACTION_STOP = "com.rnzhy.powerview.action.STOP"
+        /** 通知栏的悬浮窗开关：切换 overlayEnabled。 */
+        const val ACTION_TOGGLE_OVERLAY = "com.rnzhy.powerview.action.TOGGLE_OVERLAY"
 
         /** 采样间隔由设置决定，默认 1s；放电时放宽到 2 倍以省电。 */
         private const val NOTIFY_UPDATE_MS = 2_000L
@@ -103,6 +105,7 @@ class ChargingPowerService : Service() {
         ensureChannel()
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         observeOverlaySetting()
+        observeNotificationSource()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -110,11 +113,38 @@ class ChargingPowerService : Service() {
             stopEverything()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_TOGGLE_OVERLAY) {
+            // 服务没在跑（用户停过记录）时通知本来就不存在；万一有个残留的
+            // PendingIntent 被点到，不要顺手把服务拉起来——直接结束自己。
+            if (!isRunning) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            // 通知栏里的悬浮窗开关：只改设置，挂/摘由 observeOverlaySetting 的
+            // 协程统一处理（它已经在监听 overlayEnabled），这里不重复 addView，
+            // 否则和采样线程的 ensureOverlayAttached 撞在一起会叠出多个悬浮窗。
+            val enable = !Prefs.settings.value.overlayEnabled
+            // 开启前先确认系统授权，否则开了也不会出现悬浮窗（用户只会觉得开关坏了）
+            if (enable && !canDrawOverlays()) {
+                android.widget.Toast.makeText(
+                    this,
+                    "未授予「显示在其他应用上层」权限，请在 App 内设置里授权",
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
+            } else {
+                Prefs.setOverlayEnabled(enable)
+            }
+            // 立刻刷新通知上的按钮文案，不用等下一次采样
+            lastNotificationText = ""
+            updateNotification(PowerState.info.value)
+            return START_STICKY
+        }
 
         isRunning = true
         PowerRecorder.setRunning(true)
         Prefs.setUserStopped(false)
-        startInForeground(buildNotification("读取中…"))
+        // 首帧通知也按当前数据源拼（选着插座时不写本机电池的状态）
+        startInForeground(buildNotification(formatPower(PowerState.info.value)))
 
         acquireWakeLockIfNeeded()
         // 保活只在用户没关掉「极致保活」开关时才排；关了就让系统正常回收进程
@@ -293,6 +323,27 @@ class ChargingPowerService : Service() {
 
     // ---------------------------------------------------------------- 通知
 
+    /**
+     * 通知正文跟随「当前数据源」刷新。
+     *
+     * 采样循环里那次 updateNotification 带的是本机电池数据；选了插座时正文要写
+     * 插座名 + 已通电/已断电 + 插座功率，而这些值来自 PlugManager（由插座采样
+     * 循环更新，与本服务的采样循环无关）。所以额外观察设置里的 activeDid 和
+     * 插座 live 快照，任何一边变化都重算一次正文（文案相同则不会真的 notify）。
+     */
+    private fun observeNotificationSource() {
+        scope.launch {
+            // 三路都只是"触发器"：设备切换、插座读数更新、设备清单刷新，
+            // 任一变化就按当前状态重算正文（updateNotification 内部去重）。
+            kotlinx.coroutines.flow.combine(
+                Prefs.settings,
+                PlugManager.live,
+                PlugManager.devices,
+            ) { _, _, _ -> Unit }
+                .collectLatest { updateNotification(PowerState.info.value) }
+        }
+    }
+
     private fun startInForeground(notification: Notification) {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
@@ -319,8 +370,11 @@ class ChargingPowerService : Service() {
 
     private fun updateNotification(info: PowerInfo?) {
         val text = formatPower(info)
-        if (text == lastNotificationText) return
-        lastNotificationText = text
+        // 悬浮窗按钮的文案随开关状态变化，也要算进"是否需要重发"的判断里，
+        // 否则从 App 里开关悬浮窗后，通知上的按钮会一直停在旧文案。
+        val key = "$text|${Prefs.settings.value.overlayEnabled}"
+        if (key == lastNotificationText) return
+        lastNotificationText = key
         getSystemService(NotificationManager::class.java)
             .notify(NOTIFICATION_ID, buildNotification(text))
     }
@@ -341,6 +395,14 @@ class ChargingPowerService : Service() {
             Intent(this, ChargingPowerService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val overlayPi = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, ChargingPowerService::class.java).apply { action = ACTION_TOGGLE_OVERLAY },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        // 动作文案写"点了会怎样"，比只写"悬浮窗"更好判断当前状态
+        val overlayLabel = if (Prefs.settings.value.overlayEnabled) "关闭悬浮窗" else "开启悬浮窗"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_power)
@@ -353,26 +415,52 @@ class ChargingPowerService : Service() {
             .setShowWhen(false)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(0, overlayLabel, overlayPi)
             .addAction(0, "停止", stopPi)
             .build()
     }
 
+    /**
+     * 通知栏正文：`设备 + 状态 + 功率`，跟随当前选择的数据源。
+     *
+     * 例：`本机电池 有线充电 33 W`、`热水器 已通电 2003 W`。
+     * 之前这里固定显示本机电池的充电类型 + 已记录时长；用户要求
+     * 去掉时长（没有意义），并按当前设备切换。
+     *
+     * 功率取值：< 10 W 保留一位小数（放电时常见 0.x W，取整会变成 0 W），
+     * 否则取整——和用户给的示例（33 W / 2003 W）一致。
+     */
     private fun formatPower(info: PowerInfo?): String {
-        if (info == null) return "读取失败"
-        val span = PowerRecorder.span()
-        val recorded = if (span == null) {
-            "未记录"
+        val did = Prefs.settings.value.miActiveDid
+        val device = if (did.isNotEmpty()) {
+            PlugManager.devices.value.firstOrNull { it.did == did }
         } else {
-            val minutes = (span.last - span.first) / 60_000L
-            if (minutes >= 60) "${minutes / 60} 小时" else "$minutes 分钟"
+            null
         }
-        return String.format(
-            Locale.US,
-            "%s · %.2f W · 已记录 %s",
-            info.chargingType.label,
-            info.powerW,
-            recorded,
-        )
+        if (device != null) {
+            val live = PlugManager.live.value[device.did]
+            val name = device.name.ifEmpty { device.model }.ifEmpty { "插座" }
+            val state = when (live?.switchOn) {
+                true -> "已通电"
+                false -> "已断电"
+                null -> ""
+            }
+            val power = live?.reading?.powerW?.takeUnless { it.isNaN() }
+            return joinLine(name, state, power)
+        }
+        // 本机电池（也覆盖"选中的插座已从清单消失"的回退情况）
+        val state = info?.label.orEmpty()
+        val power = info?.powerW?.toFloat()
+        return joinLine("本机电池", state, power)
+    }
+
+    private fun joinLine(device: String, state: String, powerW: Float?): String {
+        val powerText = when {
+            powerW == null || powerW.isNaN() -> "-- W"
+            powerW < 10f -> String.format(Locale.US, "%.1f W", powerW)
+            else -> String.format(Locale.US, "%.0f W", powerW)
+        }
+        return listOf(device, state, powerText).filter { it.isNotEmpty() }.joinToString(" ")
     }
 
     // ---------------------------------------------------------------- 保活

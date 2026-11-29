@@ -76,6 +76,13 @@ class MainActivity : ComponentActivity() {
                 var accountOpen by remember { mutableStateOf(false) }
                 val view = LocalView.current
 
+                // 启动时每天核对一次 GitHub Release 最新版本（逻辑同 engCamera）：
+                // 当天已查过直接用本地缓存，联网失败下次启动重试，全程静默。
+                // 结果写进 UpdateChecker.update，设置抽屉的署名行观察它显示更新提示。
+                LaunchedEffect(Unit) {
+                    UpdateChecker.checkIfNeeded(this@MainActivity, appVersionName(this@MainActivity))
+                }
+
                 // 进入伪息屏时隐藏状态栏/导航栏并保持常亮，退出时恢复
                 androidx.compose.runtime.LaunchedEffect(aodMode) {
                     // 悬浮窗挂在 WindowManager 上，不在 Compose 树里，必须显式通知服务摘掉
@@ -118,6 +125,10 @@ class MainActivity : ComponentActivity() {
                     PowerScreen(
                         onEnterAod = { aodMode = true },
                         onOpenAccount = { accountOpen = true },
+                        // 伪息屏 / 账号页盖住首页时，首页曲线必须停止响应：
+                        // 这两页没铺满可点击区域，点空白处会穿透到曲线弹出读数气泡，
+                        // 而气泡是独立窗口的 Popup，会直接飘在登录页上面。
+                        chartObscured = aodMode || accountOpen,
                     )
 
                     AnimatedVisibility(
