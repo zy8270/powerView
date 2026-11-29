@@ -30,6 +30,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -39,6 +40,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -79,8 +82,19 @@ fun formatEnergy(wh: Double): String =
         String.format(Locale.US, "%.1fWh", wh)
     }
 
-/** 气泡状态：被点中的样本 + 该样本在绘图区里的实际坐标（虚线十字从这里画）。 */
-private class BubbleState(val sample: PowerSample, val markerX: Float, val markerY: Float)
+/**
+ * 气泡状态。
+ *
+ * [markerX] / [markerY] 是**样本**在绘图区里的坐标，虚线十字画在这里；
+ * [fingerY] 是手指按下时的 y，气泡跟着手指走（用户要求气泡始终在手指上方，
+ * 而不是飘到曲线数据点上方）。
+ */
+private class BubbleState(
+    val sample: PowerSample,
+    val markerX: Float,
+    val markerY: Float,
+    val fingerY: Float,
+)
 
 /** 未锁定单击弹出的气泡多久自动消失（锁定态的读数气泡不消失）。 */
 private const val BUBBLE_TIMEOUT_MS = 5_000L
@@ -142,6 +156,8 @@ fun PowerChart(
     var bubble by remember { mutableStateOf<BubbleState?>(null) }
     // 绘图区尺寸：气泡横向夹取要用
     var plotSize by remember { mutableStateOf(IntSize.Zero) }
+    // 绘图区在窗口里的绝对位置：气泡用 Popup 画，必须换算成屏幕坐标
+    var plotOrigin by remember { mutableStateOf(Offset.Zero) }
 
     // 未锁定时单击弹出的气泡 5 秒后自动消失；锁定态的气泡一直留着（读数用），
     // 直到用户解锁或重新点别的点。
@@ -263,9 +279,12 @@ fun PowerChart(
                     .weight(1f)
                     .height(resolvedHeight)
                     .onSizeChanged { plotSize = it }
+                    .onGloballyPositioned { coords ->
+                        plotOrigin = coords.positionInRoot()
+                    }
                     .pointerInput(Unit) {
                         // 按 x 取最近样本并弹气泡（十字交叉点用样本真实坐标）
-                        fun showBubbleAt(x: Float) {
+                        fun showBubbleAt(x: Float, fingerY: Float) {
                             val w = size.width.toFloat().coerceAtLeast(1f)
                             val h = size.height.toFloat().coerceAtLeast(1f)
                             sampleAtX(x, w)?.let { (s, sx) ->
@@ -278,6 +297,7 @@ fun PowerChart(
                                         axisMaxLive,
                                         h,
                                     ),
+                                    fingerY,
                                 )
                                 currentOnInspect(s)
                             }
@@ -289,6 +309,7 @@ fun PowerChart(
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             val downX = down.position.x
+                            val downY = down.position.y
                             var lastX = downX
                             var totalDx = 0f
                             var totalDy = 0f
@@ -300,7 +321,7 @@ fun PowerChart(
 
                             // 锁定：按下即开始读数（气泡跟手），滑动只换取样的点
                             if (currentLocked) {
-                                showBubbleAt(downX)
+                                showBubbleAt(downX, downY)
                             }
 
                             while (true) {
@@ -354,7 +375,7 @@ fun PowerChart(
 
                                 if (currentLocked) {
                                     // 锁定：横向滑动 = 移动读数点，不改变曲线
-                                    showBubbleAt(change.position.x)
+                                    showBubbleAt(change.position.x, change.position.y)
                                     change.consume()
                                 } else if (!zooming && axis == 1) {
                                     // 未锁定：横向拖动平移窗口
@@ -367,7 +388,7 @@ fun PowerChart(
 
                             // 松手：未锁定、没定向/纯点击 = 单击读数
                             if (!currentLocked && axis == 0 && !zooming) {
-                                showBubbleAt(downX)
+                                showBubbleAt(downX, downY)
                             }
                         }
                     },
@@ -558,10 +579,11 @@ fun PowerChart(
                         ordered = ordered,
                         scale = scale,
                         tapX = state.markerX,
-                        tapY = state.markerY,
+                        tapY = state.fingerY,
                         plotWidthPx = plotSize.width,
                         timeFormatSec = timeFormatSec,
                         plugSource = plugSource,
+                        plotOrigin = plotOrigin,
                     )
                 }
             }
@@ -609,7 +631,16 @@ private fun yOfValue(value: Float, axisMin: Float, axisMax: Float, height: Float
     return height - ((value - axisMin) / span).coerceIn(0f, 1f) * height
 }
 
-/** 读数气泡：显示被点中样本的时间与全部勾选指标的值。 */
+/**
+ * 读数气泡：显示被点中样本的时间与全部勾选指标的值。
+ *
+ * **定位规则**（用户要求）：气泡永远在**手指**上方，而不是飘到曲线数据点上方——
+ * 手指按哪儿气泡就在哪儿的上面，读数才跟得上。
+ *
+ * [fingerY] 是手指在绘图区里的 y（可能超出绘图区：锁定态下滑到曲线外读数时，
+ * 气泡允许压到卡片其它区域，但不许出屏幕）。用 [Popup] 画，才能突破卡片的
+ * 裁剪范围；位置再按屏幕可用高度夹取一次。
+ */
 @Composable
 private fun ChartBubble(
     sample: PowerSample,
@@ -620,17 +651,56 @@ private fun ChartBubble(
     plotWidthPx: Int,
     timeFormatSec: SimpleDateFormat,
     plugSource: Boolean = false,
+    /** 绘图区在窗口里的绝对位置：把绘图区坐标换算成屏幕坐标要用。 */
+    plotOrigin: Offset = Offset.Zero,
 ) {
     var bubbleSize by remember { mutableStateOf(IntSize.Zero) }
+    val view = androidx.compose.ui.platform.LocalView.current
+    // 屏幕尺寸（不含系统栏），气泡两个方向都要夹取
+    val screenW: Float = remember(view) {
+        (view.rootView.width.takeIf { it > 0 } ?: view.width).toFloat()
+    }
+    val screenH: Float = remember(view) {
+        (view.rootView.height.takeIf { it > 0 } ?: view.height).toFloat()
+    }
+    val gap = with(androidx.compose.ui.platform.LocalDensity.current) { 10.dp.roundToPx() }
+
+    // 位置必须由 **Popup 自己的 offset 参数** 决定：Popup 的窗口只包住内容，
+    // 用内部的 Modifier.offset 会把内容推出窗口、被裁掉（试过，气泡直接看不见）。
+    // 第一帧还没量到尺寸时先按 0 尺寸估一个位置，量到后自动重排。
+    val measured = bubbleSize != IntSize.Zero
+    val px = run {
+        val wanted = plotOrigin.x + tapX - bubbleSize.width / 2f
+        wanted.coerceIn(0f, (screenW - bubbleSize.width).coerceAtLeast(0f))
+    }
+    val py = run {
+        val fingerAbsY = plotOrigin.y + tapY
+        val above = fingerAbsY - bubbleSize.height - gap
+        val below = fingerAbsY + gap
+        when {
+            // 优先贴在手指上方（用户要求气泡始终在手指上方）
+            above >= 0f -> above
+            // 上方放不下（比如手指贴着屏幕顶）就翻到手指下方
+            below + bubbleSize.height <= screenH -> below
+            // 两边都放不下就夹进屏幕内
+            else -> (screenH - bubbleSize.height).coerceAtLeast(0f)
+        }
+    }
+
+    androidx.compose.ui.window.Popup(
+        offset = IntOffset(px.roundToInt(), py.roundToInt()),
+        properties = androidx.compose.ui.window.PopupProperties(
+            focusable = false,
+            // 气泡不吃触摸：锁定态滑动读数时手指可以继续滑
+            dismissOnClickOutside = false,
+            dismissOnBackPress = false,
+        ),
+    ) {
     Column(
         modifier = Modifier
-            .offset {
-                val x = (tapX - bubbleSize.width / 2f)
-                    .coerceIn(0f, (plotWidthPx - bubbleSize.width).coerceAtLeast(0).toFloat())
-                val y = (tapY - bubbleSize.height - 10.dp.roundToPx()).coerceAtLeast(0f)
-                IntOffset(x.roundToInt(), y.roundToInt())
-            }
             .onSizeChanged { bubbleSize = it }
+            // 量到尺寸之前先隐藏一帧，避免气泡在左上角闪一下
+            .then(if (measured) Modifier else Modifier.alpha(0f))
             .clip(RoundedCornerShape(6.dp))
             .background(Color(0xF2, 0x10, 0x10, 0x10))
             .border(1.dp, CodeColors.Border, RoundedCornerShape(6.dp))
@@ -681,6 +751,7 @@ private fun ChartBubble(
                 )
             }
         }
+    }
     }
 }
 
