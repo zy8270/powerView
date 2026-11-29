@@ -144,6 +144,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // 前台标记：悬浮窗只在这个 App 不在前台时才显示（App 内已有同样的大数字）
+        PowerState.setAppForeground(true)
+    }
+
+    override fun onStop() {
+        PowerState.setAppForeground(false)
+        super.onStop()
+    }
+
     /** 每次回到前台都确保采样服务活着（用户没主动停止时）。 */
     override fun onResume() {
         super.onResume()

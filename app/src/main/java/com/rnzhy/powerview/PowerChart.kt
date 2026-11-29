@@ -775,23 +775,20 @@ private fun computeAxisRange(
     metrics: List<Metric>,
     scale: DisplayScale,
 ): Pair<Float, Float> {
-    var min = Float.NaN
+    // 下限**恒为 0**（用户要求：曲线最小值不再跟着数据走，所有曲线都从 0 起），
+    // 上限取可见曲线的最大值。这样不同窗口之间高度可比，不会被数据下限抬起来。
     var max = Float.NaN
     for (s in samples) {
         for (m in metrics) {
             val v = s.valueOf(m, scale)
             if (v.isNaN()) continue
-            if (min.isNaN() || v < min) min = v
             if (max.isNaN() || v > max) max = v
         }
     }
-    if (min.isNaN()) return 0f to 1f
-    // 所有值都相同（水平直线）时区间退化为一个点，上下各让 1 或 5% 避免除零
-    if (max - min < 1e-4f) {
-        val pad = max(1f, abs(max) * 0.05f)
-        return (min - pad) to (max + pad)
-    }
-    return min to max
+    if (max.isNaN()) return 0f to 1f
+    // 上限 <= 0（数据全为 0 或负值）时给一个正区间，避免除零和负轴
+    if (max <= 1e-4f) return 0f to 1f
+    return 0f to max
 }
 
 /** 数值在 Y 轴上的位置比例：0 = 区间底部，1 = 区间顶部。 */

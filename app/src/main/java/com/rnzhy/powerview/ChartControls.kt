@@ -104,6 +104,70 @@ fun WindowPickerButton(
     }
 }
 
+/**
+ * 列表展示间隔选择器：`【1s ⌄】`，点击展开下拉。
+ *
+ * 和曲线的时间选择器同一个交互（用户要求"改为像曲线一样的时间选择器"），
+ * 选项里新增了 5 分 / 10 分。
+ */
+@Composable
+fun IntervalPickerButton(
+    intervalMs: Long,
+    onSelect: (Long) -> Unit,
+    options: List<Pair<String, Long>>,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box(modifier) {
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(7.dp))
+                .background(CodeColors.PanelAlt)
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() },
+                    onClick = { expanded = true },
+                )
+                .padding(horizontal = 9.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "间隔 ${options.firstOrNull { it.second == intervalMs }?.first ?: "--"}",
+                color = CodeColors.Text,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Spacer(Modifier.width(3.dp))
+            ChevronIcon(CodeColors.TextDim, Modifier.size(13.dp))
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = CodeColors.PanelAlt,
+        ) {
+            options.forEach { (label, ms) ->
+                val selected = ms == intervalMs
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = label,
+                            color = if (selected) CodeColors.Accent else CodeColors.Text,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                        )
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelect(ms)
+                    },
+                )
+            }
+        }
+    }
+}
+
 /** 锁定按钮：锁定后高亮，曲线定格、手势改为读数。 */
 @Composable
 fun LockButton(

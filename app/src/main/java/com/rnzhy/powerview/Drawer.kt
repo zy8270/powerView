@@ -17,11 +17,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
@@ -149,7 +152,13 @@ fun RightSideDrawer(
     }
 }
 
-/** 顶栏：标题居中，左侧账号（小人），右侧齿轮。 */
+/**
+ * 顶栏：标题居中，左侧账号（小人），右侧齿轮。
+ *
+ * 标题就是当前数据源（本机电池 / 插座名）。插座时右侧带一小段采样通道
+ * （LAN / 云端 / 离线），并且**点标题弹出数据源菜单**——这样设备切换不再
+ * 单独占一行，标题位置也不用再写死「功率计」。
+ */
 @Composable
 fun PowerTopBar(
     title: String,
@@ -157,6 +166,11 @@ fun PowerTopBar(
     onAccountClick: () -> Unit,
     accountActive: Boolean,
     modifier: Modifier = Modifier,
+    /** 标题右侧的小注解（插座采样通道）；null 不显示。 */
+    titleTrailing: String? = null,
+    titleTrailingColor: Color = CodeColors.TextDim,
+    /** 点击标题的回调；null = 不可点（只有本机电池一个数据源）。 */
+    onTitleClick: (() -> Unit)? = null,
 ) {
     Box(
         modifier = modifier
@@ -166,14 +180,54 @@ fun PowerTopBar(
             .height(52.dp)
             .padding(horizontal = 8.dp),
     ) {
-        Text(
-            text = title,
-            color = CodeColors.Text,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.align(Alignment.Center),
-            maxLines = 1,
-        )
+        Row(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .then(
+                    if (onTitleClick != null) {
+                        Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .clickable(
+                                indication = null,
+                                interactionSource = remember { MutableInteractionSource() },
+                                onClick = onTitleClick,
+                            )
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    } else {
+                        Modifier
+                    }
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = title,
+                color = CodeColors.Text,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (titleTrailing != null) {
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = titleTrailing,
+                    color = titleTrailingColor,
+                    fontSize = 10.sp,
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                    maxLines = 1,
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                )
+            }
+            if (onTitleClick != null) {
+                Spacer(Modifier.width(2.dp))
+                Icon(
+                    imageVector = Icons.Filled.ArrowDropDown,
+                    contentDescription = "切换数据源",
+                    tint = CodeColors.TextDim,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
         // 左侧：小米账号入口，与右上角设置对称；登录后小人点亮
         Box(
             Modifier

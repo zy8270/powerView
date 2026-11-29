@@ -70,6 +70,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -117,7 +118,13 @@ private val ListIntervals = listOf(
     "10秒" to 10_000L,
     "30秒" to 30_000L,
     "1分" to 60_000L,
+    "5分" to 5 * 60_000L,
+    "10分" to 10 * 60_000L,
 )
+
+/** 列表间隔按钮上的短标签（和曲线时间选择器同一套写法：1s / 5m / 10m）。 */
+private fun formatListInterval(ms: Long): String =
+    if (ms < 60_000L) "${ms / 1000}s" else "${ms / 60_000L}m"
 
 @Composable
 fun PowerScreen(
@@ -148,6 +155,8 @@ fun PowerScreen(
     var panOffsetMs by remember { mutableLongStateOf(0L) }
     var drawerOpen by remember { mutableStateOf(false) }
     var debugExpanded by remember { mutableStateOf(true) }
+    // 点标题弹出的数据源菜单（本机电池 + 各插座）
+    var sourceMenuOpen by remember { mutableStateOf(false) }
 
     // ---------------- 曲线交互状态 ----------------
     // 窗口长度本身存在 Prefs（双指缩放后是任意值）；缩放过程中先改本地状态，
@@ -159,6 +168,8 @@ fun PowerScreen(
     var locked by remember { mutableStateOf(false) }
     var lockAnchorMs by remember { mutableLongStateOf(0L) }
     var fullscreen by remember { mutableStateOf(false) }
+    // 列表视图的全屏（纵向铺满整屏的表格，不转横屏）
+    var listFullscreen by remember { mutableStateOf(false) }
     // 每次用户操作（拖动/缩放）自增，用来重启"自动回到实时"的倒计时
     var interactionTick by remember { mutableIntStateOf(0) }
 
@@ -299,13 +310,49 @@ fun PowerScreen(
             },
         ) {
             Column(Modifier.fillMaxSize().background(CodeColors.Background)) {
+                // 顶栏 + 挂在标题下方的数据源菜单（点标题弹出）
+                Box(Modifier.fillMaxWidth()) {
                 PowerTopBar(
-                    title = "功率计",
+                    // 标题直接显示当前数据源：本机电池 / 插座名。
+                    // 之前是「功率计」+ 一行「设备：xx ▾」下拉，两处重复且占一行高度。
+                    title = activePlug?.let { it.name.ifEmpty { it.model } } ?: "本机电池",
+                    titleTrailing = activePlug?.let { plug ->
+                        // 采样通道（LAN / 云端）挪到标题右侧，作为插座名的小注解
+                        plugLiveMap[plug.did]?.transport
+                    },
+                    titleTrailingColor = when (plugLive?.transport) {
+                        "LAN" -> CodeColors.Charging
+                        "云端" -> CodeColors.Type
+                        "离线" -> CodeColors.Discharging
+                        else -> CodeColors.TextDim
+                    },
+                    onTitleClick = if (plugDevices.isNotEmpty()) {
+                        { sourceMenuOpen = true }
+                    } else null,
                     onSettingsClick = { drawerOpen = true },
                     onAccountClick = onOpenAccount,
                     // accountVersion 参与 key 语义：登录/登出后 accountActive 才会刷新
                     accountActive = accountVersion >= 0 && MiAccount.loggedIn(),
                 )
+                // 菜单锚在标题正下方：父 Box 尺寸为 0，用 TopCenter + 偏移定位
+                Box(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 52.dp),
+                ) {
+                    SourceMenu(
+                        expanded = sourceMenuOpen,
+                        onDismiss = { sourceMenuOpen = false },
+                        plugs = plugDevices,
+                        liveMap = plugLiveMap,
+                        selectedDid = activePlug?.did ?: "",
+                        onSelect = { did ->
+                            sourceMenuOpen = false
+                            Prefs.setMiActiveDid(did)
+                        },
+                    )
+                }
+                }
 
                 // 列表模式下不能套 verticalScroll：列表自身要占满剩余高度，
                 // 外层再可滚会让整页能上下拖动（拖动列表时偶尔带动整页）。
@@ -342,27 +389,16 @@ fun PowerScreen(
 
                     Spacer(Modifier.height(8.dp))
 
-                    // ---------------- 数据源下拉 + 视图切换（同一行，切换钮右对齐） ----------------
-                    // 设备名标题与数据源横栏信息重复，合并为一个「设备：xx ▼」下拉，
-                    // 点开列出全部数据源（本机电池 + 各插座），多设备时也能放下
+                    // ---------------- 视图切换（右对齐） ----------------
+                    // 设备选择已经上移到标题（点标题弹出数据源菜单），这一行只留曲线/列表切换
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (plugDevices.isNotEmpty()) {
-                            SourceDropdown(
-                                label = activePlug?.let { it.name.ifEmpty { it.model } } ?: "本机电池",
-                                plugs = plugDevices,
-                                liveMap = plugLiveMap,
-                                selectedDid = activePlug?.did ?: "",
-                                onSelect = { did -> Prefs.setMiActiveDid(did) },
-                            )
-                        } else {
-                            Text(
-                                text = "充电功率记录",
-                                color = CodeColors.Text,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                            )
-                        }
+                        Text(
+                            text = "充电功率记录",
+                            color = CodeColors.Text,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
                         Spacer(Modifier.weight(1f))
                         SegmentedToggle(
                             options = listOf("曲线", "列表"),
@@ -433,6 +469,7 @@ fun PowerScreen(
                             intervalMs = settings.listIntervalMs,
                             plugDid = activePlug?.did,
                             modifier = Modifier.fillMaxSize(),
+                            onRequestFullscreen = { listFullscreen = true },
                         )
                     }
                     }
@@ -496,6 +533,81 @@ fun PowerScreen(
                 onGesture = { onChartGesture(it) },
                 hint = chartHint,
             )
+        }
+
+        // ---------------- 列表全屏（纵向表格） ----------------
+        AnimatedVisibility(
+            visible = listFullscreen,
+            enter = fadeIn(),
+            exit = fadeOut(),
+        ) {
+            ListFullscreen(
+                onExit = { listFullscreen = false },
+            ) {
+                SampleList(
+                    version = if (activePlug == null) recorderVersion else plugVersion,
+                    scale = if (activePlug == null) scale else DisplayScale.Identity,
+                    unitMa = settings.currentUnitMa && activePlug == null,
+                    intervalMs = settings.listIntervalMs,
+                    plugDid = activePlug?.did,
+                    modifier = Modifier.fillMaxSize(),
+                    fullscreen = true,
+                    onExitFullscreen = { listFullscreen = false },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 列表全屏页：纵向铺满整屏的表格。
+ *
+ * 不转横屏——表格是纵向长条数据，竖屏能一次看到更多行；只隐藏系统栏、
+ * 铺满整屏，右上角给一个返回 v 标。系统返回键同样退出。
+ */
+@Composable
+private fun ListFullscreen(
+    onExit: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val activity = LocalContext.current as? android.app.Activity
+    val view = androidx.compose.ui.platform.LocalView.current
+
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        val controller = activity?.window?.let {
+            androidx.core.view.WindowCompat.getInsetsController(it, view)
+        }
+        controller?.systemBarsBehavior =
+            androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller?.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            controller?.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    androidx.activity.compose.BackHandler(enabled = true) { onExit() }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(CodeColors.Background)
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = {},
+            ),
+    ) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(start = 6.dp, top = 4.dp, end = 6.dp, bottom = 4.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.weight(1f))
+                BackChevronButton(onClick = onExit)
+            }
+            Spacer(Modifier.height(4.dp))
+            Box(Modifier.weight(1f).fillMaxWidth()) { content() }
         }
     }
 }
@@ -647,7 +759,7 @@ private fun ChartFullscreen(
 @Composable
 private fun StatusBar(running: Boolean) {
     val dotColor = if (running) CodeColors.Charging else CodeColors.TextDim
-    val text = if (running) "采样中 · 点击功率数字进入全屏" else "已停止"
+    val text = if (running) "采样中 · 点击功率息屏展示" else "已停止"
     // 视觉重心居中：前导状态点占了一截宽度，整行直接居中会让文字本体偏左；
     // 在行尾补一个等宽的透明圆点，把文字本体"顶"回视觉中心
     val line = buildAnnotatedString {
@@ -685,27 +797,11 @@ private fun PowerHeadline(
                 interactionSource = remember { MutableInteractionSource() },
                 onClick = onClick,
             )
-            .padding(top = 8.dp),
+            .padding(top = 2.dp, bottom = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Row(verticalAlignment = Alignment.Bottom) {
-            // 用系统默认字体：等宽字体的小数点左右留白过宽，可读性差
-            Text(
-                text = display,
-                color = CodeColors.Text,
-                fontSize = 84.sp,
-                fontWeight = FontWeight.Light,
-                letterSpacing = 0.sp,
-            )
-            Text(
-                text = "W",
-                color = CodeColors.TextDim,
-                fontSize = 17.sp,
-                // 数字放大后行盒下方的 descent 也变大，这里同步加 3dp
-                // 才能让 W 的基线继续贴着数字的基线（11dp 是 64sp 时的值）
-                modifier = Modifier.padding(bottom = 14.dp, start = 3.dp),
-            )
-        }
+        BigPowerNumber(display)
+        Spacer(Modifier.height(2.dp))
         // 状态文字移到功率下方；右侧紧跟记录时长
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(text = label, color = labelColor, fontSize = 12.sp, maxLines = 1)
@@ -724,93 +820,95 @@ private fun PowerHeadline(
 }
 
 /**
- * 数据源下拉：设备：xx + 展开箭头，点开列出「本机电池 + 各插座」供选择。
- * 插座多时下拉列表自动滚动，不再像横排 chips 那样放不下。
+ * 84 sp 的功率大数字 + 右侧单位。
+ *
+ * **上下留白必须靠 `includeFontPadding = false` + `lineHeight = fontSize` 收掉**：
+ * 默认行盒用的是字体 ascent/descent，数字只有字形那么高，行盒上下会各留一大截
+ * 看不见的空隙，于是"上排文字到数字"看着比"数字到下排文字"宽一截（用户实测差
+ * 约 15 px）。关掉字体自带留白、把行高压到字号后，行盒几乎贴着字形，
+ * 上下间距才能靠 `padding` / `Spacer` 精确控制，两种数据源共用同一套数值。
  */
 @Composable
-private fun SourceDropdown(
-    label: String,
+private fun BigPowerNumber(display: String) {
+    Row(verticalAlignment = Alignment.Bottom) {
+        // 用系统默认字体：等宽字体的小数点左右留白过宽，可读性差
+        Text(
+            text = display,
+            color = CodeColors.Text,
+            fontSize = 84.sp,
+            fontWeight = FontWeight.Light,
+            letterSpacing = 0.sp,
+            lineHeight = 84.sp,
+            style = TextStyle(
+                platformStyle = androidx.compose.ui.text.PlatformTextStyle(
+                    includeFontPadding = false,
+                ),
+            ),
+        )
+        Text(
+            text = "W",
+            color = CodeColors.TextDim,
+            fontSize = 17.sp,
+            // 数字行盒收紧后基线也上移了，W 往下贴 10dp 才能与数字基线对齐
+            modifier = Modifier.padding(bottom = 10.dp, start = 3.dp),
+        )
+    }
+}
+
+/**
+ * 数据源菜单（点顶栏标题弹出）。
+ *
+ * 用 0 尺寸锚点 + `DropdownMenu`：菜单自动贴着锚点下方展开，并自己处理
+ * 点击外部关闭 / 返回键关闭，不需要额外弹窗。切换后立刻更新数据源。
+ */
+@Composable
+private fun SourceMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
     plugs: List<MiDevice>,
     liveMap: Map<String, PlugLive>,
     selectedDid: String,
     onSelect: (String) -> Unit,
 ) {
-    var expanded by remember { mutableStateOf(false) }
-    Box {
-        Row(
-            Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .background(CodeColors.PanelAlt)
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() },
-                    onClick = { expanded = true },
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        containerColor = CodeColors.PanelAlt,
+    ) {
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = "本机电池",
+                    color = if (selectedDid.isEmpty()) CodeColors.Accent else CodeColors.Text,
+                    fontSize = 12.5.sp,
                 )
-                .padding(horizontal = 10.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(text = "设备：", color = CodeColors.TextDim, fontSize = 12.sp, maxLines = 1)
-            Text(
-                text = label,
-                color = CodeColors.Text,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                modifier = Modifier.widthIn(max = 150.dp),
-            )
-            Icon(
-                imageVector = Icons.Filled.ArrowDropDown,
-                contentDescription = "切换设备",
-                tint = CodeColors.TextDim,
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            containerColor = CodeColors.PanelAlt,
-        ) {
+            },
+            onClick = { onSelect("") },
+        )
+        plugs.forEach { plug ->
+            val online = liveMap[plug.did]?.transport?.let { it != "离线" } ?: false
             DropdownMenuItem(
-                text = {
-                    Text(
-                        text = "本机电池",
-                        color = if (selectedDid.isEmpty()) CodeColors.Accent else CodeColors.Text,
-                        fontSize = 12.5.sp,
+                leadingIcon = {
+                    Box(
+                        Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (online) CodeColors.Charging
+                                else CodeColors.TextDim.copy(alpha = 0.5f),
+                            ),
                     )
                 },
-                onClick = {
-                    expanded = false
-                    onSelect("")
+                text = {
+                    Text(
+                        text = plug.name.ifEmpty { plug.model },
+                        color = if (plug.did == selectedDid) CodeColors.Accent else CodeColors.Text,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                    )
                 },
+                onClick = { onSelect(plug.did) },
             )
-            plugs.forEach { plug ->
-                val online = liveMap[plug.did]?.transport?.let { it != "离线" } ?: false
-                DropdownMenuItem(
-                    leadingIcon = {
-                        Box(
-                            Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (online) CodeColors.Charging
-                                    else CodeColors.TextDim.copy(alpha = 0.5f),
-                                ),
-                        )
-                    },
-                    text = {
-                        Text(
-                            text = plug.name.ifEmpty { plug.model },
-                            color = if (plug.did == selectedDid) CodeColors.Accent else CodeColors.Text,
-                            fontSize = 12.5.sp,
-                            maxLines = 1,
-                        )
-                    },
-                    onClick = {
-                        expanded = false
-                        onSelect(plug.did)
-                    },
-                )
-            }
         }
     }
 }
@@ -831,10 +929,10 @@ private fun PlugHeadline(
         String.format(Locale.US, "%.2f", it.rawPowerW)
     } ?: "--.--"
     val on = live?.switchOn
+    // 设备名已经在顶栏标题里了，这里只留采样通道与延迟，避免同一行重复两遍名字
     val label = buildString {
-        append(device.name.ifEmpty { device.model })
         live?.let {
-            append(" · ${it.transport}")
+            append(it.transport)
             if (it.rttMs > 0) append(" ${it.rttMs}ms")
         }
     }
@@ -857,25 +955,16 @@ private fun PlugHeadline(
                 interactionSource = remember { MutableInteractionSource() },
                 onClick = onClick,
             )
-            .padding(top = 8.dp),
+            .padding(top = 2.dp, bottom = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text(text = label, color = CodeColors.TextDim, fontSize = 12.sp, maxLines = 1)
-        Row(verticalAlignment = Alignment.Bottom) {
-            Text(
-                text = powerText,
-                color = CodeColors.Text,
-                fontSize = 84.sp,
-                fontWeight = FontWeight.Light,
-                letterSpacing = 0.sp,
-            )
-            Text(
-                text = "W",
-                color = CodeColors.TextDim,
-                fontSize = 17.sp,
-                modifier = Modifier.padding(bottom = 14.dp, start = 3.dp),
-            )
+        // 采样通道（LAN / 云端 + 延迟）作为数字上方的小字，与电池源的状态行对称
+        if (label.isNotEmpty()) {
+            Text(text = label, color = CodeColors.TextDim, fontSize = 11.sp, maxLines = 1)
+            Spacer(Modifier.height(2.dp))
         }
+        BigPowerNumber(powerText)
+        Spacer(Modifier.height(2.dp))
         // 状态文字（已通电/已断电）+ 右侧记录时长，与电池源同一位置
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (stateText.isNotEmpty()) {
@@ -1061,6 +1150,10 @@ private fun SampleList(
     intervalMs: Long,
     plugDid: String? = null,
     modifier: Modifier = Modifier,
+    /** 全屏表格模式：不显示卡片外壳与全屏按钮（已经全屏了）。 */
+    fullscreen: Boolean = false,
+    onRequestFullscreen: () -> Unit = {},
+    onExitFullscreen: () -> Unit = {},
 ) {
     var rows by remember { mutableStateOf(emptyList<PowerSample>()) }
     var reachedOldest by remember { mutableStateOf(false) }
@@ -1269,22 +1362,25 @@ private fun SampleList(
                 }
                 }
             }
-            // 展示间隔：列表下方一排按钮，默认 1 秒（每条都展示）
+            // 展示间隔：改成和曲线一样的时间选择器（折叠下拉），右下角是全屏按钮。
+            // 原来是七个并排 chip，加了 5分/10分 之后一行放不下，也容易点错。
             Row(
                 Modifier
                     .fillMaxWidth()
                     .background(CodeColors.PanelAlt.copy(alpha = 0.5f))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                ListIntervals.forEach { (label, ms) ->
-                    WindowChip(
-                        label = label,
-                        selected = ms == intervalMs,
-                        onClick = { Prefs.setListInterval(ms) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+                IntervalPickerButton(
+                    intervalMs = intervalMs,
+                    onSelect = { Prefs.setListInterval(it) },
+                    options = ListIntervals,
+                )
+                Spacer(Modifier.weight(1f))
+                FullscreenButton(
+                    fullscreen = fullscreen,
+                    onToggle = if (fullscreen) onExitFullscreen else onRequestFullscreen,
+                )
             }
         }
     }
@@ -1358,9 +1454,12 @@ private fun SettingsPanel(
         overlayGranted = canDrawOverlays(context)
     }
 
+    // 外层不可滚：署名常驻在最底部；内层才滚动，所以「非官方项目」跟着内容走
+    Column(Modifier.fillMaxSize()) {
     Column(
         Modifier
-            .fillMaxSize()
+            .weight(1f)
+            .fillMaxWidth()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp),
     ) {
@@ -1581,33 +1680,8 @@ private fun SettingsPanel(
             }
         }
 
-        // 署名置底（参考 engCamera 的设置抽屉），点击直达 GitHub 仓库主页
-        HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
-        Text(
-            // 版本名 + versionCode 运行时读取，发布日期随版本手更
-            text = "powerView v${appVersionName(context)} (${appVersionCode(context)}) · " +
-                "Rnzhy 2026.11.29 · MIT",
-            color = CodeColors.Comment,
-            fontSize = 10.sp,
-            fontFamily = FontFamily.Monospace,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() },
-                    onClick = {
-                        runCatching {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse(POWERVIEW_REPO_URL))
-                            )
-                        }
-                    },
-                )
-                .padding(vertical = 10.dp),
-        )
-        // 非官方声明：避免用户误以为与小米官方有关
+        // 非官方声明：避免用户误以为与小米官方有关。
+        // 它跟着设置项一起滚动（不常驻），常驻的只有下面那行署名。
         Text(
             text = "非官方项目，与小米公司无关",
             color = CodeColors.LineNumber,
@@ -1615,7 +1689,38 @@ private fun SettingsPanel(
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             modifier = Modifier.fillMaxWidth(),
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(12.dp))
+    }
+
+    // ---------------- 常驻署名 ----------------
+    // 白字、压成一排、空格分隔、英文括号、不带日期（用户要求）。
+    // 放在滚动区之外，翻设置项时它不会跟着滚走；点击直达 GitHub 仓库主页。
+    HorizontalDivider(color = CodeColors.Border.copy(alpha = 0.5f))
+    Text(
+        text = "powerView v${appVersionName(context)} (${appVersionCode(context)}) " +
+            "Rnzhy MIT",
+        color = Color.White,
+        fontSize = 10.sp,
+        fontFamily = FontFamily.Monospace,
+        maxLines = 1,
+        softWrap = false,
+        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(POWERVIEW_REPO_URL))
+                        )
+                    }
+                },
+            )
+            .padding(vertical = 10.dp),
+    )
     }
 
     if (showMaHint) {

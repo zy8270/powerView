@@ -183,6 +183,12 @@ class ChargingPowerService : Service() {
             detachOverlay()
             return
         }
+        // App 在前台时不显示：页面里已经有同样的大数字，再飘一块灰底纯属挡视线。
+        // 只有退到后台 / 别的 App 上才需要它。
+        if (PowerState.appForeground.value) {
+            detachOverlay()
+            return
+        }
         if (overlayReady && overlay != null) return
         // 系统层面没授权时直接跳过，避免每次采样都白跑一次 addView
         if (!canDrawOverlays()) return
@@ -221,6 +227,18 @@ class ChargingPowerService : Service() {
                 if (active) {
                     detachOverlay()
                 } else if (Prefs.settings.value.overlayEnabled) {
+                    ensureOverlayAttached()
+                }
+            }
+        }
+        // App 进前台摘掉、退到后台再挂回来
+        scope.launch {
+            PowerState.appForeground.collectLatest { foreground ->
+                if (foreground) {
+                    detachOverlay()
+                } else if (Prefs.settings.value.overlayEnabled &&
+                    !PowerState.aodActive.value
+                ) {
                     ensureOverlayAttached()
                 }
             }

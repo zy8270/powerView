@@ -23,11 +23,26 @@ object PowerState {
     private val _aodActive = MutableStateFlow(false)
     val aodActive: StateFlow<Boolean> = _aodActive.asStateFlow()
 
+    /**
+     * App 是否在前台。
+     *
+     * 悬浮窗只在**离开 App 之后**才需要显示——在 App 内本来就有大数字和曲线，
+     * 再飘一块灰底只会挡住内容。MainActivity 的 onStart/onStop 维护这个标记，
+     * 服务侧据此摘挂悬浮窗（悬浮窗挂在 WindowManager 上、不在 Compose 树里，
+     * 只能靠这个标记通信）。
+     */
+    private val _appForeground = MutableStateFlow(false)
+    val appForeground: StateFlow<Boolean> = _appForeground.asStateFlow()
+
     fun update(info: PowerInfo?) {
         _info.value = info
     }
 
     fun setAodActive(active: Boolean) {
         _aodActive.value = active
+    }
+
+    fun setAppForeground(foreground: Boolean) {
+        _appForeground.value = foreground
     }
 }
