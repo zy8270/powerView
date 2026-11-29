@@ -158,6 +158,29 @@ private const val LIST_BATCH = 200
 private const val LIST_DISPLAY_BATCH = 50
 
 /**
+ * 单次翻页最多取多少轮原始记录（硬上限，防死循环）。
+ *
+ * 5 分钟间隔下要凑 50 行展示行 ≈ 15000 条原始记录 = 75 轮，留一倍余量。
+ * 超过上限就先把已取到的交给列表，下次滑到底再继续。
+ */
+private const val LIST_PAGE_ROUNDS = 200
+
+/**
+ * 首屏按间隔放大取批量：大间隔下 200 条原始记录只出 1 行展示行，
+ * 首屏只剩一行、后面全靠翻页补，看起来像"列表是空的"。
+ *
+ * 取 `展示行数 × 间隔/秒`，夹在 [LIST_BATCH] ~ [LIST_FIRST_ROWS_MAX] 之间；
+ * 1 秒间隔仍是 200 条，5 分钟间隔取到上限 5000 条（≈16 行）。
+ */
+private const val LIST_FIRST_ROWS_MAX = 5_000
+
+private fun listFirstBatch(intervalMs: Long): Int {
+    val want = (LIST_DISPLAY_BATCH.toLong() * intervalMs / 1_000L)
+        .coerceIn(LIST_BATCH.toLong(), LIST_FIRST_ROWS_MAX.toLong())
+    return want.toInt()
+}
+
+/**
  * 列表表格总宽：时间 152 + 功率 66 + 电压 62 + 电流 74 + 温度 62 + 电量 56
  * 加上行内左右各 12 的内边距。表头与数据行共用同一个宽度，横向滚动才对得齐。
  */
@@ -438,7 +461,6 @@ fun PowerScreen(
                     if (activePlug == null) {
                         PowerHeadline(
                             info = liveInfo,
-                            recordedText = "已记录${formatSpan(chartData.spanMinutes)}",
                             onClick = onEnterAod,
                         )
                     } else {
@@ -446,7 +468,6 @@ fun PowerScreen(
                             device = activePlug,
                             live = plugLive,
                             fallbackSample = chartData.samples.lastOrNull(),
-                            recordedText = "已记录${formatSpan(chartData.spanMinutes)}",
                             onClick = onEnterAod,
                         )
                     }
@@ -523,7 +544,7 @@ fun PowerScreen(
                                 scale = if (activePlug == null) scale else DisplayScale.Identity,
                                 metrics = chartMetrics,
                                 metricCandidates = Metric.Togglable.filter { it in supported },
-                                energyLabels = if (activePlug == null) "充入" to "放电" else "用电" to "待机",
+                                recordedText = "已记录${formatSpan(chartData.spanMinutes)}",
                                 plugSource = activePlug != null,
                                 panOffsetMs = panOffsetMs,
                                 locked = locked,
@@ -606,7 +627,6 @@ fun PowerScreen(
                         if ((profile?.temperaturePiid ?: 0) > 0) add(Metric.TEMPERATURE)
                     }
                 },
-                energyLabels = if (activePlug == null) "充入" to "放电" else "用电" to "待机",
                 plugSource = activePlug != null,
                 panOffsetMs = panOffsetMs,
                 locked = locked,
@@ -724,7 +744,6 @@ private fun ChartFullscreen(
     windowMs: Long,
     scale: DisplayScale,
     metrics: Set<Metric>,
-    energyLabels: Pair<String, String>,
     plugSource: Boolean,
     panOffsetMs: Long,
     locked: Boolean,
@@ -797,9 +816,10 @@ private fun ChartFullscreen(
                 // 横屏全屏：v 尖朝左（指向屏幕顶部方向）
                 BackChevronButton(onClick = onExit)
                 Spacer(Modifier.width(8.dp))
+                // 插座源只有「用电」一桶（另一桶是按开关位分的"待机"，断电时
+                // 功率恒为 0、积分值永远是 0，没有意义），电池源才是充入/放电
                 Text(
-                    text = "${energyLabels.first}${formatEnergy(energy.chargedWh)} " +
-                        "${energyLabels.second}${formatEnergy(energy.dischargedWh)}",
+                    text = formatEnergyText(energy, plugSource),
                     color = CodeColors.TextDim,
                     fontSize = 10.5.sp,
                     fontFamily = FontFamily.Monospace,
@@ -871,7 +891,6 @@ private fun StatusBar(running: Boolean) {
 @Composable
 private fun PowerHeadline(
     info: PowerInfo?,
-    recordedText: String,
     onClick: () -> Unit,
 ) {
     val display = info?.let { String.format(Locale.US, "%.2f", it.powerW) } ?: "--.--"
@@ -894,20 +913,8 @@ private fun PowerHeadline(
     ) {
         BigPowerNumber(display)
         Spacer(Modifier.height(2.dp))
-        // 状态文字移到功率下方；右侧紧跟记录时长
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(text = label, color = labelColor, fontSize = 12.sp, maxLines = 1)
-            if (recordedText.isNotEmpty()) {
-                Spacer(Modifier.width(7.dp))
-                Text(
-                    text = recordedText,
-                    color = CodeColors.TextDim,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                )
-            }
-        }
+        // 大数字下方只留供电状态；记录时长已挪到曲线卡片左上角
+        Text(text = label, color = labelColor, fontSize = 12.sp, maxLines = 1)
     }
 }
 
@@ -1111,7 +1118,6 @@ private fun PlugHeadline(
     device: MiDevice,
     live: PlugLive?,
     fallbackSample: PowerSample?,
-    recordedText: String,
     onClick: () -> Unit,
 ) {
     // 采样还没回来时用最近一条落盘记录兜底显示
@@ -1146,21 +1152,9 @@ private fun PlugHeadline(
     ) {
         BigPowerNumber(powerText)
         Spacer(Modifier.height(2.dp))
-        // 状态文字（已通电/已断电）+ 右侧记录时长，与电池源同一位置
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (stateText.isNotEmpty()) {
-                Text(text = stateText, color = stateColor, fontSize = 12.sp, maxLines = 1)
-            }
-            if (recordedText.isNotEmpty()) {
-                Spacer(Modifier.width(7.dp))
-                Text(
-                    text = recordedText,
-                    color = CodeColors.TextDim,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                )
-            }
+        // 大数字下方只留供电状态；记录时长已挪到曲线卡片左上角
+        if (stateText.isNotEmpty()) {
+            Text(text = stateText, color = stateColor, fontSize = 12.sp, maxLines = 1)
         }
     }
 }
@@ -1208,7 +1202,8 @@ private fun ChartCard(
     scale: DisplayScale,
     metrics: Set<Metric>,
     metricCandidates: List<Metric>,
-    energyLabels: Pair<String, String>,
+    /** 记录时长文字（"已记录1小时20分"），显示在卡片左上角。 */
+    recordedText: String,
     plugSource: Boolean,
     panOffsetMs: Long,
     locked: Boolean,
@@ -1231,18 +1226,34 @@ private fun ChartCard(
                     dischargedWh = data.rawEnergy.dischargedWh * scale.powerFactor,
                 )
             }
-            // 能量统计在卡片最上方（紧凑格式：充入0.1Wh 放电0.0mWh，
-            // 数字与单位之间不加空格才放得下）
-            Text(
-                text = "${energyLabels.first}${formatEnergy(energy.chargedWh)} " +
-                    "${energyLabels.second}${formatEnergy(energy.dischargedWh)}",
-                color = CodeColors.TextDim,
-                fontSize = 9.5.sp,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                softWrap = false,
-                textAlign = TextAlign.Start,
-            )
+            // 顶部一行：左边「已记录x小时x分」，右边能量统计（右对齐）。
+            // 原来「已记录」跟在大数字下面的状态文字后面，功率大数字下方只该留
+            // 供电状态；记录时长属于曲线的时间维度，挪到曲线右上角更贴切。
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = recordedText,
+                    color = CodeColors.TextDim,
+                    fontSize = 9.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                    textAlign = TextAlign.Start,
+                )
+                Spacer(Modifier.weight(1f))
+                // 紧凑格式：充入0.1Wh 放电0.0mWh，数字与单位之间不加空格才放得下
+                Text(
+                    text = formatEnergyText(energy, plugSource),
+                    color = CodeColors.TextDim,
+                    fontSize = 9.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                    textAlign = TextAlign.End,
+                )
+            }
             Spacer(Modifier.height(8.dp))
             // **永远渲染曲线本体**，空窗口由它自己在画布中间提示"该时段暂无记录"。
             // 之前是 if (samples.isEmpty()) 整个换成 EmptyHint，组件被替换后手势
@@ -1362,35 +1373,55 @@ private fun SampleList(
     // 切换数据源时必须**整表清空重拉**——rows 是 remember 状态，换源后仍残留
     // 旧设备的数据，其最新时间戳会把新设备的记录全部过滤掉，列表看起来不刷新。
     var loadedSource by remember { mutableStateOf<String?>(null) }
+    // 当前 rows 是按哪个展示间隔的首屏批量取的。间隔从小改大（1 秒 → 5 分钟）后，
+    // 已加载的 200 条原始记录只能抽出一行展示行，必须按新间隔重新取首屏。
+    var loadedInterval by remember { mutableStateOf(intervalMs) }
 
-    LaunchedEffect(version, plugDid) {
+    LaunchedEffect(version, plugDid, intervalMs) {
         val sourceKey = plugDid ?: ""
         val switching = loadedSource != sourceKey
+        val intervalChanged = loadedInterval != intervalMs
+        val reload = switching || intervalChanged
         val rec = plugDid?.let { PlugManager.recorder(it) }
-        val emptyNow = if (rec != null) rec.size() == 0 else PowerRecorder.size() == 0
-        if (emptyNow) {
-            rows = emptyList()
-            reachedOldest = false
-            loadedSource = sourceKey
-            return@LaunchedEffect
-        }
-        val newest = rows.firstOrNull()?.timestamp
-        val fresh = if (switching || newest == null) {
-            // 换了数据源（或首次加载）：整批重拉，旧设备的数据一行都不保留
-            if (rec != null) rec.recent(limit = LIST_BATCH) else PowerRecorder.recent(limit = LIST_BATCH)
-        } else {
-            if (rec != null) rec.recentAfter(newest, limit = LIST_BATCH) else PowerRecorder.recentAfter(newest, limit = LIST_BATCH)
+        val newest = if (reload) null else rows.firstOrNull()?.timestamp
+        val firstBatch = listFirstBatch(intervalMs)
+        // size() 要读文件头、recent/recentAfter 要扫当天记录：全部放到 IO 线程。
+        // 这个 effect 每来一条新样本（默认 1 秒）就重启一次，在主线程做等于
+        // 每秒一次磁盘 IO，记录攒多以后界面就开始发顿。
+        val fresh = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val emptyNow = if (rec != null) rec.size() == 0 else PowerRecorder.size() == 0
+            if (emptyNow) {
+                null
+            } else if (reload || newest == null) {
+                // 换了数据源 / 换了展示间隔（或首次加载）：整批重拉，旧数据一行都不保留。
+                // 首屏批量按间隔放大，否则大间隔下只出一行展示行（像空列表）。
+                if (rec != null) rec.recent(limit = firstBatch)
+                else PowerRecorder.recent(limit = firstBatch)
+            } else {
+                if (rec != null) rec.recentAfter(newest, limit = LIST_BATCH)
+                else PowerRecorder.recentAfter(newest, limit = LIST_BATCH)
+            }
         }
         loadedSource = sourceKey
-        if (switching) {
+        loadedInterval = intervalMs
+        if (fresh == null) {
             rows = emptyList()
             reachedOldest = false
+            return@LaunchedEffect
+        }
+        if (reload) {
+            rows = emptyList()
+            reachedOldest = false
+        }
+        // 首屏一次就取完了最早记录：直接标记到底，避免再触发一轮翻页
+        if (reload && fresh.size < firstBatch) {
+            reachedOldest = true
         }
         if (fresh.isNotEmpty()) {
             val wasAtTop = listState.firstVisibleItemIndex == 0 &&
                 listState.firstVisibleItemScrollOffset == 0
-            rows = fresh + if (switching) emptyList() else rows
-            if (wasAtTop || switching) listState.scrollToItem(0)
+            rows = fresh + if (reload) emptyList() else rows
+            if (wasAtTop || reload) listState.scrollToItem(0)
         }
     }
 
@@ -1410,22 +1441,38 @@ private fun SampleList(
                 if (currentRows.isEmpty() || reachedOldest || loading.value) return@collect
                 if (lastVisible < displaySize - 5) return@collect
                 loading.value = true
-                // 大间隔下一批原始记录只能换来几行展示行，所以循环取到展示行
-                // 净增 LIST_DISPLAY_BATCH（或取完最早记录）为止，保证这次触发
-                // 后列表足够长、能连续下滑。新记录严格更旧，桶计数可以增量算：
-                // 与已加载最旧一条同桶的不算新行（该桶已有展示行）。
-                var added = 0
-                var lastBucket = currentRows.last().timestamp / intervalMs
-                while (!reachedOldest && added < LIST_DISPLAY_BATCH) {
-                    val older = if (plugDid != null) {
-                        PlugManager.recorder(plugDid).recentBefore(currentRows.last().timestamp, LIST_BATCH)
-                    } else {
-                        PowerRecorder.recentBefore(currentRows.last().timestamp, LIST_BATCH)
-                    }
-                    if (older.isEmpty()) {
-                        reachedOldest = true
-                    } else {
-                        rows = currentRows + older
+                try {
+                    // **必须用局部累加器，不能循环里读 currentRows**：currentRows 是
+                    // rememberUpdatedState，只有重组后才更新，循环中始终是旧值。
+                    // 于是每轮都拿同一个"最旧时间戳"去查同一批记录，列表原地不动、
+                    // 展示行数也不涨，循环永不结束——大间隔（5 分钟）下一批 200 条
+                    // 原始记录只换来 0~1 行展示行，要凑够 LIST_DISPLAY_BATCH 得循环
+                    // 七十多轮，每轮都把当天 8 万条记录扫一遍，主线程直接卡死闪退。
+                    val base = currentRows
+                    val acc = ArrayList<PowerSample>(base.size + LIST_BATCH)
+                    acc += base
+                    var added = 0
+                    var lastBucket = base.last().timestamp / intervalMs
+                    var oldestTs = base.last().timestamp
+                    var exhausted = false
+                    // 轮数上限兜底：即使桶计算出现意外也不会无限循环
+                    var rounds = 0
+                    while (!exhausted && added < LIST_DISPLAY_BATCH && rounds < LIST_PAGE_ROUNDS) {
+                        rounds++
+                        // recentBefore 已在存储层改成二分定位（O(log n + limit)），
+                        // 不再每次从当天末尾逐条往回扫；仍放 IO 线程避免占主线程。
+                        val older = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            if (plugDid != null) {
+                                PlugManager.recorder(plugDid).recentBefore(oldestTs, LIST_BATCH)
+                            } else {
+                                PowerRecorder.recentBefore(oldestTs, LIST_BATCH)
+                            }
+                        }
+                        if (older.isEmpty()) {
+                            exhausted = true
+                            break
+                        }
+                        acc += older
                         for (s in older) {
                             val bucket = s.timestamp / intervalMs
                             if (bucket != lastBucket) {
@@ -1433,9 +1480,16 @@ private fun SampleList(
                                 lastBucket = bucket
                             }
                         }
+                        // 时间戳没有前进（理论上不会，防御时钟回拨/重复数据）也停
+                        val next = older.last().timestamp
+                        if (next >= oldestTs) exhausted = true else oldestTs = next
                     }
+                    reachedOldest = exhausted
+                    // 一次性提交，避免每轮都复制整个列表
+                    rows = acc
+                } finally {
+                    loading.value = false
                 }
-                loading.value = false
             }
     }
 

@@ -329,26 +329,33 @@ fun IntervalPickerButton(
  *
  * 两种状态**锁梁都水平居中在锁体正上方**（早先解锁态把锁梁右移到 0.66w，
  * 右腿跑到锁体外面去了，看起来整个上半圆和锁体错开——用户报的就是这个）：
- * - 锁定：锁梁半圆的圆心落在锁体顶边，左右两条腿都插进锁体，完全闭合；
- * - 解锁：锁梁整体抬高，**只留右腿**落到锁体，左侧空出缺口——一眼看出没锁上。
+ * - 锁定：锁梁半圆的**弦线抬到锁体顶边之上**，只有两条腿插进锁体，完全闭合；
+ * - 解锁：锁梁整体再抬高，**只留右腿**落到锁体，左侧空出缺口——一眼看出没锁上。
+ *
+ * 弦线（半圆两端点连线）必须比锁体顶边高出一截：早先圆心就落在顶边上，
+ * 半圆的整条下沿和锁体顶边重合，加上圆头笔画往外鼓半个线宽，看起来
+ * "上半圆埋进了锁体里"（用户反馈）。现在留出约 0.06h 的间隙，只靠两条腿相连。
  */
 private fun DrawScope.lockIcon(color: Color, locked: Boolean, size: Size) {
     val w = size.width
     val h = size.height
-    val stroke = w * 0.11f
-    // 锁体
+    val stroke = w * 0.10f
+    // 锁体（顶边 0.52h，比原来略低，给锁梁留出可见的腿）
     drawRoundRect(
         color = color,
-        topLeft = Offset(w * 0.2f, h * 0.5f),
-        size = Size(w * 0.6f, h * 0.4f),
+        topLeft = Offset(w * 0.2f, h * 0.52f),
+        size = Size(w * 0.6f, h * 0.38f),
         cornerRadius = CornerRadius(w * 0.1f),
         style = Stroke(width = stroke, cap = StrokeCap.Round),
     )
     // 锁梁半径与横向位置：两种状态一致，只有高度和"几条腿"不同
     val cx = w * 0.5f
-    val r = w * 0.19f
-    // 半圆圆心 y：锁定 = 锁体顶边（腿插进去），解锁 = 抬高到 0.38h
-    val arcCy = if (locked) h * 0.5f else h * 0.38f
+    val r = w * 0.15f
+    // 半圆圆心 y（= 弦线高度）。锁体顶边在 0.52h，圆头笔画还会往外鼓半个线宽，
+    // 所以弦线必须明显高于顶边：锁定态 0.30h（与顶边留出 0.22h 的净空，腿清晰
+    // 可见），解锁态再抬到 0.22h。早先圆心压在 0.5h 上，半圆下沿与锁体顶边
+    // 重合，加上笔画外鼓，看起来"上半圆埋进锁体里"（用户反馈）。
+    val arcCy = if (locked) h * 0.30f else h * 0.22f
     drawArc(
         color = color,
         startAngle = 180f,
@@ -358,9 +365,9 @@ private fun DrawScope.lockIcon(color: Color, locked: Boolean, size: Size) {
         size = Size(r * 2f, r * 2f),
         style = Stroke(width = stroke, cap = StrokeCap.Round),
     )
-    // 腿一律画到锁体顶边以下一点（0.56h），锁体内部被填住，
-    // 视觉上就是"腿插进锁体"，不会悬在半空
-    val legBottom = h * 0.56f
+    // 腿从弦线画到锁体内部（0.58h）：顶边以上那段是可见的锁梁，
+    // 插进去的部分被锁体轮廓"吞掉"，视觉上就是锁梁穿过顶边，不会悬在半空
+    val legBottom = h * 0.58f
     drawLine(
         color, Offset(cx + r, arcCy), Offset(cx + r, legBottom),
         strokeWidth = stroke, cap = StrokeCap.Round,

@@ -55,6 +55,10 @@ class PowerOverlay(private val context: Context) {
     private var layoutParams: WindowManager.LayoutParams? = null
     private var attached = false
 
+    /** 已请求摘除：阻止排队中的 attachOnMain 把 View 又挂回来。 */
+    @Volatile
+    private var cancelled = false
+
     /** 当前锁定在哪条边。锁定后窗口宽度变化会自动重新贴齐。 */
     private var edgeLock = Edge.NONE
 
@@ -70,7 +74,12 @@ class PowerOverlay(private val context: Context) {
      */
     fun attach(): Boolean {
         if (attached) return true
-        if (!canDrawOverlays()) return false
+        if (!canDrawOverlays()) {
+            // 没有权限：立即回调失败，调用方（服务）据此释放互斥锁，
+            // 否则锁会被永远占住，用户之后去授权也再也挂不上悬浮窗。
+            onAttachResult?.invoke(false)
+            return false
+        }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             return if (attached) true else attachOnMain()
         }
@@ -99,6 +108,10 @@ class PowerOverlay(private val context: Context) {
     private fun attachOnMain(): Boolean {
         // 幂等：任何路径重复调用都只保留一个 View，绝不叠出第二个悬浮窗
         if (attached && root != null) return true
+        // 已 detach 的对象不再复活：attach() 是 post 到主线程执行的，排队期间
+        // 用户可能已经关掉悬浮窗（detach），此时必须放弃这次挂载，否则
+        // 会在"已关闭"之后又冒出一个没人负责的 View。
+        if (cancelled) return false
         val density = context.resources.displayMetrics.density
 
         val container = FrameLayout(context).apply {
@@ -215,6 +228,12 @@ class PowerOverlay(private val context: Context) {
         }
 
         attached = true
+        // 挂上之后立刻登记为"全进程唯一实例"，并把可能残留的旧实例摘掉。
+        // 这一步必须在主线程（attachOnMain 本来就在主线程），顺序是先挂新的
+        // 再摘旧的，中间不会出现"一个都没有"的空档。
+        val previous = active
+        active = this
+        if (previous != null && previous !== this) previous.detach()
         container.post { restorePosition() }
         installTouchHandler(container, params)
         installEdgeKeeper(container, params)
@@ -223,7 +242,9 @@ class PowerOverlay(private val context: Context) {
     }
 
     fun detach() {
+        cancelled = true
         runOnMain {
+            if (active === this) active = null
             val view = root ?: return@runOnMain
             runCatching { wm.removeView(view) }
             root = null
@@ -583,19 +604,37 @@ class PowerOverlay(private val context: Context) {
         runCatching { wm.updateViewLayout(view, params) }
     }
 
-    private companion object {
-        const val LONG_PRESS_MS = 500L
-        const val TOUCH_SLOP = 12f
+    companion object {
+        private const val LONG_PRESS_MS = 500L
+        private const val TOUCH_SLOP = 12f
 
         /** 关闭后在这个时间内重新开启，位置重置到上半屏中间（找回通道）。 */
-        const val RESET_WINDOW_MS = 3_000L
+        private const val RESET_WINDOW_MS = 3_000L
 
-        val OVERLAY_BG = Color.argb(0x8C, 0x3A, 0x3F, 0x45)      // 灰色半透明
-        val OVERLAY_STROKE = Color.argb(0x33, 0xFF, 0xFF, 0xFF)
-        val OVERLAY_TEXT = Color.argb(0xE6, 0xFF, 0xFF, 0xFF)   // 白色半透明
+        /**
+         * **全进程唯一的悬浮窗实例**。
+         *
+         * 之前只有服务里的 `overlay` 字段做单例，但 [attach] 是异步的
+         * （post 到主线程），`attached` 要等主线程真正 addView 成功后才置 true。
+         * 采样线程和三个设置观察协程可能同时进入服务的 `ensureOverlayAttached()`，
+         * 各自看到"还没挂上"就各建一个对象、各 post 一次 addView——最后服务的
+         * 字段只指向最后一个，先前那些成了没人管的孤儿 View：永远停在挂上那一刻
+         * 的数字、长按也关不掉（用户报的"多个悬浮窗且数字不再刷新"）。
+         * 这里用静态引用把"全进程只有一个"落到实处：新实例真正挂上时，
+         * 主动把旧实例摘掉。
+         */
+        @Volatile
+        private var active: PowerOverlay? = null
+
+        /** 当前在屏上的唯一实例（服务字段丢了引用时兜底刷新用）。 */
+        fun current(): PowerOverlay? = active?.takeIf { it.isAttached }
+
+        private val OVERLAY_BG = Color.argb(0x8C, 0x3A, 0x3F, 0x45)      // 灰色半透明
+        private val OVERLAY_STROKE = Color.argb(0x33, 0xFF, 0xFF, 0xFF)
+        private val OVERLAY_TEXT = Color.argb(0xE6, 0xFF, 0xFF, 0xFF)   // 白色半透明
         /** 充电：粉蓝，与曲线同色。 */
-        val OVERLAY_SIGN_CHARGING = Color.parseColor("#FF6FD3FF")
+        private val OVERLAY_SIGN_CHARGING = Color.parseColor("#FF6FD3FF")
         /** 放电：亮红。深红在深色底上可读性差，这里提亮。 */
-        val OVERLAY_SIGN_DISCHARGING = Color.parseColor("#FFFF5252")
+        private val OVERLAY_SIGN_DISCHARGING = Color.parseColor("#FFFF5252")
     }
 }

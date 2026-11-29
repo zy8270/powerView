@@ -84,6 +84,21 @@ fun formatEnergy(wh: Double): String =
     }
 
 /**
+ * 曲线卡片右上角的能量文字。
+ *
+ * 电池源分充入/放电两桶，都有实际意义；插座源只有"用电"一桶——
+ * 另一桶是按记录里的开关位（`charging` 字段即开关状态）分出来的"待机"，
+ * 而插座断电时功率恒为 0，这个积分值永远是 0，显示出来只会让人以为算错了，
+ * 所以插座源只保留"用电"。
+ */
+fun formatEnergyText(energy: ChartEnergy, plugSource: Boolean): String =
+    if (plugSource) {
+        "用电${formatEnergy(energy.chargedWh)}"
+    } else {
+        "充入${formatEnergy(energy.chargedWh)} 放电${formatEnergy(energy.dischargedWh)}"
+    }
+
+/**
  * 气泡状态。
  *
  * [markerX] / [markerY] 是**样本**在绘图区里的坐标，虚线十字画在这里；

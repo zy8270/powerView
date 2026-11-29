@@ -76,6 +76,23 @@ class DailySampleStore(
 
         fun timeAt(index: Int) = ts[physical(index)]
 
+        /**
+         * 第一个时间戳 >= [ms] 的索引（都更小则返回 count）。ts 单调递增，可二分。
+         *
+         * 列表往回翻页时**必须**靠它定位起点：原来的实现每次都从当天最后一条
+         * 往前逐条比较，翻到较早的记录时等于把整天（8 万多条）重新扫一遍，
+         * 一次翻页要扫几十遍，主线程直接被压死（用户报的"改 5 分钟就卡死闪退"）。
+         */
+        fun lowerBound(ms: Long): Int {
+            var lo = 0
+            var hi = count
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (timeAt(mid) < ms) lo = mid + 1 else hi = mid
+            }
+            return lo
+        }
+
         fun sampleAt(index: Int): PowerSample {
             val p = physical(index)
             return PowerSample(
@@ -166,7 +183,15 @@ class DailySampleStore(
         if (dayKey != currentDayKey) {
             openDay(dayKey)
         }
+        // **不能假设 metaCache 里已经有这一天**：进程重启后缓存是空的，
+        // 而当天文件里可能已经有几千条记录。早先这里直接写 DayMeta(ts, ts, 1)，
+        // 于是"已记录时长"从 0 重新算起、总条数也只数重启之后写入的那些
+        // （用户看到"记录了一小时，界面却写已记录1分钟"）。
+        // ringOf 会按需加载整天，它的 count 就是写入前的真实条数，
+        // 所以先取 ring、拿到 count，再 add。
         val ring = ringOf(dayKey)
+        val countBefore = ring.count
+        val firstBefore = if (countBefore > 0) ring.timeAt(0) else null
         ring.add(ts, voltageMv, currentUa, powerW, temperatureC, levelPercent, charging)
 
         val out = currentRaf
@@ -187,11 +212,11 @@ class DailySampleStore(
             }
         }
         // 元信息随写随更，避免查询时重读
-        val meta = metaCache[dayKey]
-        metaCache[dayKey] = if (meta == null) {
-            DayMeta(ts, ts, 1)
+        val known = metaCache[dayKey]
+        metaCache[dayKey] = if (known == null) {
+            DayMeta(firstBefore ?: ts, ts, countBefore + 1)
         } else {
-            DayMeta(meta.firstTs, ts, meta.count + 1)
+            DayMeta(known.firstTs, ts, known.count + 1)
         }
         return ts
     }
@@ -481,10 +506,10 @@ class DailySampleStore(
         val days = availableDays()
         for (day in days.asReversed()) {
             val ring = ringOf(day)
-            for (i in ring.count - 1 downTo 0) {
-                val s = ring.sampleAt(i)
-                if (s.timestamp <= afterMs) break
-                out += s
+            // 二分找到第一条 > afterMs 的记录，从末尾往回取，不再逐条比较
+            val from = ring.lowerBound(afterMs + 1)
+            for (i in ring.count - 1 downTo from) {
+                out += ring.sampleAt(i)
                 if (out.size >= limit) return out
             }
         }
@@ -499,10 +524,11 @@ class DailySampleStore(
         val days = availableDays()
         for (day in days.asReversed()) {
             val ring = ringOf(day)
-            for (i in ring.count - 1 downTo 0) {
-                val s = ring.sampleAt(i)
-                if (s.timestamp >= beforeMs) continue
-                out += s
+            // 二分定位到 beforeMs 之前的第一条（lowerBound 的返回值再减一），
+            // 这样翻页成本是 O(log n + limit)，与当天记录总数无关。
+            val end = ring.lowerBound(beforeMs) - 1
+            for (i in end downTo 0) {
+                out += ring.sampleAt(i)
                 if (out.size >= limit) return out
             }
         }

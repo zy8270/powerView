@@ -72,7 +72,14 @@ class ChargingPowerService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var loopJob: Job? = null
     private var overlay: PowerOverlay? = null
-    private var overlayReady = false
+    /**
+     * 悬浮窗创建互斥锁。
+     *
+     * 采样线程 + 三个设置观察协程都会调 [ensureOverlayAttached]，而 attach()
+     * 是异步的；不互斥的话它们同时看到"还没挂上"就会各建一个 View，
+     * 叠出多个悬浮窗（且只有最后一个在刷新数字）。
+     */
+    private val attaching = java.util.concurrent.atomic.AtomicBoolean(false)
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastNotify = 0L
     private var lastNotificationText = ""
@@ -174,7 +181,10 @@ class ChargingPowerService : Service() {
             updateNotification(info)
         }
         ensureOverlayAttached()
-        overlay?.refresh()
+        // 刷新时优先用服务字段，但字段可能因为并发/异常路径丢了引用（比如
+        // 新实例挂上时把旧的摘了）。退回到全进程唯一实例，避免"悬浮窗在屏上
+        // 但数字再也不刷新"。
+        (overlay ?: PowerOverlay.current())?.refresh()
         return info
     }
 
@@ -193,33 +203,52 @@ class ChargingPowerService : Service() {
             return
         }
         // 已经挂好且确实在屏上就什么都不做。
-        // 注意 overlayReady 只是"曾经挂成功过"的标记，真正是否在屏上要看 attached。
         val current = overlay
         if (current != null && current.isAttached) return
-        // 系统层面没授权时直接跳过，避免每次采样都白跑一次 addView
-        if (!canDrawOverlays()) return
-        // 单实例：任何时候只允许存在一个悬浮窗。旧对象先摘掉，再挂新的，
-        // 否则并发/异常路径下会残留孤儿 View（用户遇到过 4 个悬浮窗叠在一起）。
-        current?.detach()
-        val candidate = PowerOverlay(this)
-        overlay = candidate
-        candidate.onAttachResult = { ok ->
-            if (!ok) {
-                // 挂失败就清掉引用，下一次采样重试；不要留一个"以为挂了"的僵尸对象
-                if (overlay === candidate) overlay = null
-                overlayReady = false
-            } else {
-                overlayReady = true
+        // **同一时刻只允许一个线程走创建流程**。采样线程和三个设置观察协程
+        // 都会调到这里；attach() 是异步的（post 到主线程），不加锁的话它们
+        // 都能看到"还没挂上"，于是各建一个对象、各 addView 一次，
+        // 服务字段只留下最后一个，其余的成了数字永不刷新的孤儿悬浮窗。
+        if (!attaching.compareAndSet(false, true)) return
+        // attach() 若走异步路径，锁由 onAttachResult 释放；其余路径在这里释放。
+        var lockHandedOff = false
+        try {
+            // 系统层面没授权时直接跳过，避免每次采样都白跑一次 addView
+            if (!canDrawOverlays()) return
+            // 双保险：即使服务字段丢了引用，只要全进程已有一个实例在屏上就不再新建。
+            // 同时把引用接回来，否则这个实例永远没人调 refresh()——正是用户看到的
+            // "悬浮窗还在、数字却不再刷新"。
+            val live = PowerOverlay.current()
+            if (live != null) {
+                overlay = live
+                return
             }
+            // 单实例：任何时候只允许存在一个悬浮窗。旧对象先摘掉，再挂新的，
+            // 否则并发/异常路径下会残留孤儿 View（用户遇到过 4 个悬浮窗叠在一起）。
+            current?.detach()
+            val candidate = PowerOverlay(this)
+            overlay = candidate
+            candidate.onAttachResult = { ok ->
+                if (!ok) {
+                    // 挂失败就清掉引用，下一次采样重试；不要留一个"以为挂了"的僵尸对象
+                    if (overlay === candidate) overlay = null
+                }
+                attaching.set(false)
+            }
+            // 非主线程调用 attach() 一定返回 false 并 post，锁交给回调释放
+            lockHandedOff = !candidate.attach()
+        } finally {
+            if (!lockHandedOff) attaching.set(false)
         }
-        candidate.attach()
     }
 
     private fun detachOverlay() {
         val o = overlay
         overlay = null
-        overlayReady = false
-        o?.onAttachResult = null
+        // 摘掉时可能有一次 attach 还在主线程队列里；回调被清空就没人释放互斥锁，
+        // 之后再也挂不上悬浮窗。这里直接释放，并把回调换成只释放锁的空实现。
+        attaching.set(false)
+        o?.onAttachResult = { attaching.set(false) }
         o?.detach()
     }
 
