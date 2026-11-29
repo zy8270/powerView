@@ -197,6 +197,37 @@ fun BackArrowButton(
 }
 
 /**
+ * 记录开关（顶栏齿轮左边那个）。
+ *
+ * 等价于通知栏的「停止」按钮，但它是**双向**的：正在记录时点击 = 停止，
+ * 已停止时点击 = 重新开始记录。之前只有通知栏一个「停止」，停了之后就再没有
+ * 入口能重新开始（只能杀进程重开），所以这里显式补一个启动入口。
+ *
+ * 配色：记录中 = 与账号图标登录态同色的青绿；已停止 = 红。
+ */
+@Composable
+fun RecordingButton(
+    recording: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val color = if (recording) CodeColors.Charging else CodeColors.Discharging
+    Box(
+        modifier = modifier
+            .size(40.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = onToggle,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        PowerIcon(color, Modifier.size(22.dp))
+    }
+}
+
+/**
  * 列表展示间隔选择器：`【间隔 1秒 ⌄】`，点击展开下拉。
  *
  * 和曲线的时间选择器同一个交互（用户要求"改为像曲线一样的时间选择器"），
@@ -384,6 +415,34 @@ private fun DrawScope.backArrowIcon(color: Color, size: Size) {
     )
 }
 
+/** 电源符号：顶部留缺口的圆环 + 中间一条竖线。 */
+private fun DrawScope.powerIcon(color: Color, size: Size) {
+    val w = size.width
+    val h = size.height
+    val stroke = w * 0.12f
+    val r = w * 0.36f
+    val cx = w / 2f
+    val cy = h / 2f + h * 0.04f
+    // 缺口留在正上方：从 305° 顺时针扫 290°，顶部空出 70°
+    drawArc(
+        color = color,
+        startAngle = 305f,
+        sweepAngle = 290f,
+        useCenter = false,
+        topLeft = Offset(cx - r, cy - r),
+        size = Size(r * 2, r * 2),
+        style = Stroke(width = stroke, cap = StrokeCap.Round),
+    )
+    // 竖线：从环顶上方一直落到圆心附近
+    drawLine(
+        color,
+        Offset(cx, cy - r * 1.45f),
+        Offset(cx, cy - r * 0.1f),
+        strokeWidth = stroke,
+        cap = StrokeCap.Round,
+    )
+}
+
 private fun DrawScope.clockIcon(color: Color, size: Size) {
     val w = size.width
     val h = size.height
@@ -423,6 +482,11 @@ private fun ChevronDownIcon(color: Color, modifier: Modifier = Modifier) {
 @Composable
 private fun BackArrowIcon(color: Color, modifier: Modifier = Modifier) {
     Canvas(modifier) { backArrowIcon(color, size) }
+}
+
+@Composable
+private fun PowerIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) { powerIcon(color, size) }
 }
 
 @Composable

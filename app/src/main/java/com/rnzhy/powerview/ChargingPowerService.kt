@@ -110,8 +110,11 @@ class ChargingPowerService : Service() {
         startInForeground(buildNotification("读取中…"))
 
         acquireWakeLockIfNeeded()
-        PowerKeepAlive.scheduleHeartbeat(this)
-        PowerKeepAlive.scheduleJob(this)
+        // 保活只在用户没关掉「极致保活」开关时才排；关了就让系统正常回收进程
+        if (Prefs.settings.value.keepAlive) {
+            PowerKeepAlive.scheduleHeartbeat(this)
+            PowerKeepAlive.scheduleJob(this)
+        }
 
         if (loopJob?.isActive != true) {
             loopJob = scope.launch { samplingLoop() }

@@ -149,7 +149,12 @@ fun RightSideDrawer(
     }
 }
 
-/** 顶栏：标题居中，左侧账号（小人），右侧齿轮。标题只放纯文字，不做选择器。 */
+/**
+ * 顶栏：标题居中，左侧账号（小人），右侧齿轮。标题只放纯文字，不做选择器。
+ *
+ * 齿轮左边还有一个记录开关（[RecordingButton]）：记录中青色、已停止红色，
+ * 点击在开始/停止之间切换——等价于通知栏的停止按钮，但补上了「重新开始」的入口。
+ */
 @Composable
 fun PowerTopBar(
     title: String,
@@ -157,6 +162,8 @@ fun PowerTopBar(
     onAccountClick: () -> Unit,
     accountActive: Boolean,
     modifier: Modifier = Modifier,
+    recording: Boolean = true,
+    onToggleRecording: () -> Unit = {},
 ) {
     Box(
         modifier = modifier
@@ -194,6 +201,12 @@ fun PowerTopBar(
                 modifier = Modifier.size(22.dp),
             )
         }
+        // 记录开关在齿轮左边
+        RecordingButton(
+            recording = recording,
+            onToggle = onToggleRecording,
+            modifier = Modifier.align(Alignment.CenterEnd).padding(end = 44.dp),
+        )
         Box(
             Modifier
                 .align(Alignment.CenterEnd)

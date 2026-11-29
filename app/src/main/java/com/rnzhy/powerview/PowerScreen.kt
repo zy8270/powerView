@@ -132,6 +132,7 @@ fun PowerScreen(
     onOpenAccount: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val ctx = LocalContext.current
     val settings by Prefs.settings.collectAsState()
     val recorderVersion by PowerRecorder.version.collectAsState()
     val liveInfo by PowerState.info.collectAsState()
@@ -321,6 +322,27 @@ fun PowerScreen(
                     onAccountClick = onOpenAccount,
                     // accountVersion 参与 key 语义：登录/登出后 accountActive 才会刷新
                     accountActive = accountVersion >= 0 && MiAccount.loggedIn(),
+                    // 记录开关：青色=记录中，红色=已停止；等价于通知栏的停止按钮，
+                    // 但停下来之后还能从这里重新开始（通知栏停了就没有启动入口了）
+                    recording = running,
+                    onToggleRecording = {
+                        val context = ctx
+                        if (running) {
+                            // 停止：与服务里的「停止」完全一致，同时撤掉保活，
+                            // 这样用户手动停止后系统可以正常回收、不会自动拉起
+                            ChargingPowerService.stop(context)
+                            PowerKeepAlive.cancelAll(context)
+                            Prefs.setUserStopped(true)
+                        } else {
+                            // 开始：恢复保活（用户没关极致保活开关时）
+                            Prefs.setUserStopped(false)
+                            runCatching { ChargingPowerService.start(context) }
+                            if (Prefs.settings.value.keepAlive) {
+                                PowerKeepAlive.scheduleHeartbeat(context)
+                                PowerKeepAlive.scheduleJob(context)
+                            }
+                        }
+                    },
                 )
 
                 // 列表模式下不能套 verticalScroll：列表自身要占满剩余高度，

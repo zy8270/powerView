@@ -56,6 +56,10 @@ class MainActivity : ComponentActivity() {
             isAppearanceLightNavigationBars = false
         }
 
+        // 每次**冷启动**都默认开始记录，并把保活恢复起来（用户关了「极致保活」开关则不恢复）。
+        // 用户点停止后 userStopped=true，进程被杀期间不会被拉起；重新打开 App 才继续记。
+        Prefs.setUserStopped(false)
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -166,7 +170,10 @@ class MainActivity : ComponentActivity() {
         PowerRecorder.init(this)
         Prefs.setUserStopped(false)
         runCatching { ChargingPowerService.start(this) }
-        PowerKeepAlive.scheduleHeartbeat(this)
-        PowerKeepAlive.scheduleJob(this)
+        // 保活只在用户没有关掉开关时才恢复
+        if (Prefs.settings.value.keepAlive) {
+            PowerKeepAlive.scheduleHeartbeat(this)
+            PowerKeepAlive.scheduleJob(this)
+        }
     }
 }
