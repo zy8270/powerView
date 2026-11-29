@@ -667,25 +667,27 @@ private fun ChartBubble(
 
     // 位置必须由 **Popup 自己的 offset 参数** 决定：Popup 的窗口只包住内容，
     // 用内部的 Modifier.offset 会把内容推出窗口、被裁掉（试过，气泡直接看不见）。
-    // 第一帧还没量到尺寸时先按 0 尺寸估一个位置，量到后自动重排。
+    //
+    // 关键：Popup 的 offset 是**相对于父布局节点**（也就是绘图区左上角）的，
+    // 不是屏幕绝对坐标。所以先在绝对坐标里算好目标位置，再减掉 plotOrigin。
+    // 之前直接把 plotOrigin 加进 offset，等于把绘图区的位置算了两遍，
+    // 气泡就被推到屏幕底部去了。
     val measured = bubbleSize != IntSize.Zero
-    val px = run {
-        val wanted = plotOrigin.x + tapX - bubbleSize.width / 2f
-        wanted.coerceIn(0f, (screenW - bubbleSize.width).coerceAtLeast(0f))
+    val bubbleW = bubbleSize.width.toFloat()
+    val bubbleH = bubbleSize.height.toFloat()
+    // 横向：以手指所在列为中心，夹在屏幕内
+    val absX = (plotOrigin.x + tapX - bubbleW / 2f)
+        .coerceIn(0f, (screenW - bubbleW).coerceAtLeast(0f))
+    // 纵向：**优先贴在手指上方**；上方放不下才翻到手指下方；最后兜底夹进屏幕
+    val fingerAbsY = plotOrigin.y + tapY
+    val absY = when {
+        fingerAbsY - bubbleH - gap >= 0f -> fingerAbsY - bubbleH - gap
+        fingerAbsY + gap + bubbleH <= screenH -> fingerAbsY + gap
+        else -> (screenH - bubbleH).coerceAtLeast(0f)
     }
-    val py = run {
-        val fingerAbsY = plotOrigin.y + tapY
-        val above = fingerAbsY - bubbleSize.height - gap
-        val below = fingerAbsY + gap
-        when {
-            // 优先贴在手指上方（用户要求气泡始终在手指上方）
-            above >= 0f -> above
-            // 上方放不下（比如手指贴着屏幕顶）就翻到手指下方
-            below + bubbleSize.height <= screenH -> below
-            // 两边都放不下就夹进屏幕内
-            else -> (screenH - bubbleSize.height).coerceAtLeast(0f)
-        }
-    }
+    // 换算回 Popup 的父坐标系
+    val px = absX - plotOrigin.x
+    val py = absY - plotOrigin.y
 
     androidx.compose.ui.window.Popup(
         offset = IntOffset(px.roundToInt(), py.roundToInt()),

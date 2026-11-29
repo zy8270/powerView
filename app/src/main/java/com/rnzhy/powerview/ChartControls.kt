@@ -39,13 +39,12 @@ import androidx.compose.ui.unit.sp
 import com.rnzhy.powerview.ui.theme.CodeColors
 
 /**
- * 曲线卡片底部那排控制件的统一高度。
+ * 曲线卡片底部那排控制件的统一高度，**与设备选择器同高**（用户要求）。
  *
- * 时间选择器是「文字 + 箭头」、锁定/全屏是纯图标，三种控件必须**同高同宽**，
- * 否则一排里一大一小很难看（用户原话：「一大一小丑死了」）。
- * 方形图标按钮的宽高都取这个值，保证是正方的。
+ * 设备选择器是 18dp 图标 + 上下各 5dp padding = 28dp；这里取同一个值，
+ * 时间选择器、锁定、全屏三种控件都是 28dp 高，两个图标按钮是 28×28 正方。
  */
-val ChartControlHeight = 26.dp
+val ChartControlHeight = 28.dp
 
 /** 控件内的图标尺寸（比控件高度小一圈，四周留白才均匀）。 */
 private val ControlIconSize = 15.dp
@@ -173,11 +172,12 @@ fun FullscreenButton(
 }
 
 /**
- * 返回按钮：只有箭头本身，**没有背景块**（用户要求「不要按钮背景，只显示一个返回v标」）。
- * 箭头尖朝左、开口朝右，即标准返回箭头。
+ * 返回按钮：**一个「v」形折角标**，无背景块（用户明确要求 v 标，不是箭头）。
+ *
+ * 折角朝下、开口朝上，就是「收起」的意思。
  */
 @Composable
-fun BackArrowButton(
+fun BackChevronButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     tint: Color = CodeColors.Text,
@@ -192,7 +192,7 @@ fun BackArrowButton(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        BackArrowIcon(tint, Modifier.size(18.dp))
+        ChevronDownIcon(tint, Modifier.size(20.dp))
     }
 }
 
@@ -346,16 +346,16 @@ private fun DrawScope.lockIcon(color: Color, open: Boolean, size: Size) {
 private fun DrawScope.fullscreenIcon(color: Color, exit: Boolean, size: Size) {
     val w = size.width
     val h = size.height
-    val stroke = w * 0.13f
-    // 退出态的臂必须明显短于内收后两条臂之间的空隙，否则四条臂首尾相接，
-    // 图标就糊成一个方框（试过 inset .28 + arm .22：0.44 的间距正好被两条 0.22
-    // 的臂填满）。这里 0.48 的间距配 0.16 的臂，留出清晰缺口。
-    val arm = if (exit) w * 0.16f else w * 0.26f
-    val inset = if (exit) w * 0.26f else 0f
-    // 进入态臂朝内（指向画布中心），退出态臂朝外
-    val dir = if (exit) -1f else 1f
-    // 圆头笔画会从端点向外多画半个线宽，所以把整个图形往内缩半个线宽，
-    // 否则笔画上/左边缘超出画布、图标看着偏上偏左。
+    val stroke = w * 0.11f
+    val arm = w * 0.20f
+    // 非全屏（进入全屏）：4 个 L 的角贴在画布四角（角朝外），臂朝画布中心伸，
+    // 四个开口互相面对——这就是标准的「撑开」图标。
+    // 全屏（退出全屏）：4 个 L 整体内收，臂朝画布外角伸，四个角在对角相望。
+    val inset = if (exit) w * 0.30f else 0f
+    // 展开态臂朝内（-1 倍），退出态臂朝外（+1 倍）。这一位之前写反了，
+    // 导致两种状态互换：非全屏时画成了「收回」的样子，看着就是个方框。
+    val armDir = if (exit) 1f else -1f
+    // 圆头笔画会从端点向外多画半个线宽，整体内缩半个线宽才不会超出画布
     val pad = stroke / 2f
     for ((sx, sy) in listOf(-1f to -1f, 1f to -1f, -1f to 1f, 1f to 1f)) {
         val cx = if (sx < 0) inset + pad else w - inset - pad
@@ -363,14 +363,14 @@ private fun DrawScope.fullscreenIcon(color: Color, exit: Boolean, size: Size) {
         drawLine(
             color,
             Offset(cx, cy),
-            Offset(cx + sx * dir * arm, cy),
+            Offset(cx + sx * armDir * arm, cy),
             strokeWidth = stroke,
             cap = StrokeCap.Round,
         )
         drawLine(
             color,
             Offset(cx, cy),
-            Offset(cx, cy + sy * dir * arm),
+            Offset(cx, cy + sy * armDir * arm),
             strokeWidth = stroke,
             cap = StrokeCap.Round,
         )
@@ -387,32 +387,6 @@ private fun DrawScope.chevronIcon(color: Color, size: Size) {
         lineTo(w * 0.78f, h * 0.36f)
     }
     drawPath(path, color, style = Stroke(width = w * 0.13f, cap = StrokeCap.Round))
-}
-
-/** 返回箭头：尖朝左、开口朝右，带一条向右的尾巴。 */
-private fun DrawScope.backArrowIcon(color: Color, size: Size) {
-    val w = size.width
-    val h = size.height
-    val stroke = w * 0.12f
-    val tipX = w * 0.24f
-    val midY = h * 0.5f
-    val head = Path().apply {
-        moveTo(w * 0.54f, h * 0.2f)
-        lineTo(tipX, midY)
-        lineTo(w * 0.54f, h * 0.8f)
-    }
-    drawPath(
-        head,
-        color,
-        style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round),
-    )
-    drawLine(
-        color,
-        Offset(tipX, midY),
-        Offset(w * 0.84f, midY),
-        strokeWidth = stroke,
-        cap = StrokeCap.Round,
-    )
 }
 
 /** 电源符号：顶部留缺口的圆环 + 中间一条竖线。 */
@@ -477,11 +451,6 @@ private fun FullscreenIcon(color: Color, exit: Boolean, modifier: Modifier = Mod
 @Composable
 private fun ChevronDownIcon(color: Color, modifier: Modifier = Modifier) {
     Canvas(modifier) { chevronIcon(color, size) }
-}
-
-@Composable
-private fun BackArrowIcon(color: Color, modifier: Modifier = Modifier) {
-    Canvas(modifier) { backArrowIcon(color, size) }
 }
 
 @Composable

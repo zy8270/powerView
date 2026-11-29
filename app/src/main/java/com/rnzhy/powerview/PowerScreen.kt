@@ -317,7 +317,16 @@ fun PowerScreen(
         ) {
             Column(Modifier.fillMaxSize().background(CodeColors.Background)) {
                 PowerTopBar(
-                    title = "功率计",
+                    // 标题 = 当前设备名 + 采样通道小标签（LAN / 云端 / 离线）。
+                    // 纯文字展示，不是选择器；设备切换仍在下面那行「设备：xx ▾」。
+                    title = activePlug?.let { it.name.ifEmpty { it.model } } ?: "功率计",
+                    titleTag = activePlug?.let { plugLiveMap[it.did]?.transport },
+                    titleTagColor = when (plugLive?.transport) {
+                        "LAN" -> CodeColors.Charging
+                        "云端" -> CodeColors.Type
+                        "离线" -> CodeColors.Discharging
+                        else -> CodeColors.TextDim
+                    },
                     onSettingsClick = { drawerOpen = true },
                     onAccountClick = onOpenAccount,
                     // accountVersion 参与 key 语义：登录/登出后 accountActive 才会刷新
@@ -627,7 +636,7 @@ private fun ListFullscreen(
         ) {
             // 左上角返回箭头（无背景），与曲线全屏页保持一致
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                BackArrowButton(onClick = onExit)
+                BackChevronButton(onClick = onExit)
             }
             Spacer(Modifier.height(4.dp))
             Box(Modifier.weight(1f).fillMaxWidth()) { content() }
@@ -714,12 +723,14 @@ private fun ChartFullscreen(
                 .fillMaxSize()
                 .padding(start = 10.dp, top = 6.dp, end = 10.dp, bottom = 8.dp),
         ) {
-            // 顶部行：左上角返回箭头（无背景，只有箭头）+ 中间能量统计
+            // 顶部行：左上角返回 v 标（无背景）· 中间能量统计 · 右上角时间选择器。
+            // 返回键挪到左上角之后，时间选择器就顶到右上角（用户要求），
+            // 右侧竖排只留锁定 + 全屏。
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                BackArrowButton(onClick = onExit)
+                BackChevronButton(onClick = onExit)
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = "${energyLabels.first}${formatEnergy(energy.chargedWh)} " +
@@ -729,6 +740,12 @@ private fun ChartFullscreen(
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                     softWrap = false,
+                )
+                Spacer(Modifier.weight(1f))
+                WindowPickerButton(
+                    windowMs = windowMs,
+                    onSelect = onWindowSelect,
+                    square = true,
                 )
             }
             Spacer(Modifier.height(4.dp))
@@ -755,18 +772,11 @@ private fun ChartFullscreen(
                     }
                 }
                 Spacer(Modifier.width(10.dp))
-                // 右侧竖排：右上角是时间（图标），右下角是锁定 + 全屏（全屏高亮）。
-                // 全屏按钮放最底下符合播放器的直觉。
+                // 右侧竖排：只剩锁定 + 全屏，都贴底（时间选择器已上移到右上角）
                 Column(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    // 三个控件全是 26×26 的正方形，尺寸一致
-                    WindowPickerButton(
-                        windowMs = windowMs,
-                        onSelect = onWindowSelect,
-                        square = true,
-                    )
                     Spacer(Modifier.weight(1f))
                     LockButton(locked = locked, onToggle = onToggleLock)
                     FullscreenButton(fullscreen = true, onToggle = onExit)
@@ -985,13 +995,7 @@ private fun PlugHeadline(
         String.format(Locale.US, "%.2f", it.rawPowerW)
     } ?: "--.--"
     val on = live?.switchOn
-    // 设备名已经在顶栏标题里了，这里只留采样通道与延迟，避免同一行重复两遍名字
-    val label = buildString {
-        live?.let {
-            append(it.transport)
-            if (it.rttMs > 0) append(" ${it.rttMs}ms")
-        }
-    }
+    // 采样通道（LAN / 云端）已经上移到标题右侧，这里不再重复显示
     // 已通电=蓝、已断电=红（插座只有输出语义）
     val stateText = when (on) {
         true -> "已通电"
@@ -1014,11 +1018,6 @@ private fun PlugHeadline(
             .padding(top = 2.dp, bottom = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // 采样通道（LAN / 云端 + 延迟）作为数字上方的小字，与电池源的状态行对称
-        if (label.isNotEmpty()) {
-            Text(text = label, color = CodeColors.TextDim, fontSize = 11.sp, maxLines = 1)
-            Spacer(Modifier.height(2.dp))
-        }
         BigPowerNumber(powerText)
         Spacer(Modifier.height(2.dp))
         // 状态文字（已通电/已断电）+ 右侧记录时长，与电池源同一位置

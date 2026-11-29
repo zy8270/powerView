@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -152,6 +154,8 @@ fun RightSideDrawer(
 /**
  * 顶栏：标题居中，左侧账号（小人），右侧齿轮。标题只放纯文字，不做选择器。
  *
+ * 标题右侧可带一个小标签 [titleTag]：插座源用来显示采样通道
+ * （LAN / 云端 / 离线），按通道配色。
  * 齿轮左边还有一个记录开关（[RecordingButton]）：记录中青色、已停止红色，
  * 点击在开始/停止之间切换——等价于通知栏的停止按钮，但补上了「重新开始」的入口。
  */
@@ -164,6 +168,8 @@ fun PowerTopBar(
     modifier: Modifier = Modifier,
     recording: Boolean = true,
     onToggleRecording: () -> Unit = {},
+    titleTag: String? = null,
+    titleTagColor: Color = CodeColors.TextDim,
 ) {
     Box(
         modifier = modifier
@@ -173,14 +179,29 @@ fun PowerTopBar(
             .height(52.dp)
             .padding(horizontal = 8.dp),
     ) {
-        Text(
-            text = title,
-            color = CodeColors.Text,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
+        Row(
             modifier = Modifier.align(Alignment.Center),
-            maxLines = 1,
-        )
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = title,
+                color = CodeColors.Text,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (titleTag != null) {
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = titleTag,
+                    color = titleTagColor,
+                    fontSize = 9.5.sp,
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                    maxLines = 1,
+                )
+            }
+        }
         // 左侧：小米账号入口，与右上角设置对称；登录后小人点亮
         Box(
             Modifier
