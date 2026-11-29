@@ -663,7 +663,9 @@ private fun ChartBubble(
     val screenH: Float = remember(view) {
         (view.rootView.height.takeIf { it > 0 } ?: view.height).toFloat()
     }
-    val gap = with(androidx.compose.ui.platform.LocalDensity.current) { 10.dp.roundToPx() }
+    // 与手指的间距：原来 10dp 会被手指压住最下面一行文字，这里再加约 1.5 行
+    // 气泡行高（约 13sp ≈ 1.5×13dp），合计 32dp，手指按着也能完整看到全部数值。
+    val gap = with(androidx.compose.ui.platform.LocalDensity.current) { 32.dp.roundToPx() }
 
     // 位置必须由 **Popup 自己的 offset 参数** 决定：Popup 的窗口只包住内容，
     // 用内部的 Modifier.offset 会把内容推出窗口、被裁掉（试过，气泡直接看不见）。

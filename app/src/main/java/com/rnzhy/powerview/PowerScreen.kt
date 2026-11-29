@@ -66,6 +66,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -76,6 +77,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -634,7 +638,7 @@ private fun ListFullscreen(
                 .fillMaxSize()
                 .padding(start = 6.dp, top = 4.dp, end = 6.dp, bottom = 4.dp),
         ) {
-            // 左上角返回箭头（无背景），与曲线全屏页保持一致
+            // 左上角返回 v 标（无背景）：统一指向左侧，与横屏曲线全屏一致
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 BackChevronButton(onClick = onExit)
             }
@@ -730,6 +734,7 @@ private fun ChartFullscreen(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                // 横屏全屏：v 尖朝左（指向屏幕顶部方向）
                 BackChevronButton(onClick = onExit)
                 Spacer(Modifier.width(8.dp))
                 Text(
@@ -886,10 +891,16 @@ private fun BigPowerNumber(display: String) {
 }
 
 /**
- * 数据源下拉：`设备：xx ▾`，点开列出「本机电池 + 各插座」供选择。
+ * 数据源下拉：`设备：xx ▾`，点开后**和按钮连成一块**。
  *
- * `DropdownMenu` 挂在按钮本身下面，自动贴着锚点展开，并自己处理点击外部 /
- * 返回键关闭。插座多时菜单自动滚动。设备名只在这里出现，标题栏保持纯文字。
+ * 用 `DropdownMenu` 做不到"面板和按钮共用背景、背景等宽"——它的容器有自己
+ * 的内边距和宽度，圆角也和按钮对不上。所以这里自己画：
+ * - 未展开：一个圆角 8dp 的胶囊按钮；
+ * - 展开：按钮的**下圆角收成 0**，紧贴下面一块同宽的面板，面板**只有下圆角**（8dp），
+ *   两者背景同色（[CodeColors.PanelAlt]），视觉上就是一个从上往下拉出来的整体。
+ *
+ * 面板用 `Popup` 画，才能盖住下面的内容；偏移量只让出按钮自身高度
+ * （`Popup` 的 offset 相对父布局节点，不是屏幕坐标，别再叠一次绝对位置）。
  */
 @Composable
 private fun SourceDropdown(
@@ -900,15 +911,27 @@ private fun SourceDropdown(
     onSelect: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    var anchorSize by remember { mutableStateOf(IntSize.Zero) }
+    val radius = 8.dp
+
     Box {
         Row(
             Modifier
-                .clip(RoundedCornerShape(8.dp))
+                .onGloballyPositioned { coords -> anchorSize = coords.size }
+                // 展开时下圆角归零，和面板无缝拼接
+                .clip(
+                    RoundedCornerShape(
+                        topStart = radius,
+                        topEnd = radius,
+                        bottomStart = if (expanded) 0.dp else radius,
+                        bottomEnd = if (expanded) 0.dp else radius,
+                    )
+                )
                 .background(CodeColors.PanelAlt)
                 .clickable(
                     indication = null,
                     interactionSource = remember { MutableInteractionSource() },
-                    onClick = { expanded = true },
+                    onClick = { expanded = !expanded },
                 )
                 .padding(horizontal = 10.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -926,56 +949,102 @@ private fun SourceDropdown(
                 imageVector = Icons.Filled.ArrowDropDown,
                 contentDescription = "切换设备",
                 tint = CodeColors.TextDim,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier
+                    .size(18.dp)
+                    .rotate(if (expanded) 180f else 0f),
             )
         }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            containerColor = CodeColors.PanelAlt,
-        ) {
-            DropdownMenuItem(
-                text = {
-                    Text(
+
+        if (expanded) {
+            androidx.compose.ui.window.Popup(
+                // Popup 的 offset 是相对**父布局节点**（这个 Box）的，不是屏幕坐标；
+                // 父节点本身就在 anchor 处，所以只往下让出按钮高度即可。
+                offset = IntOffset(0, anchorSize.height),
+                onDismissRequest = { expanded = false },
+                properties = androidx.compose.ui.window.PopupProperties(
+                    focusable = true,
+                    dismissOnClickOutside = true,
+                    dismissOnBackPress = true,
+                ),
+            ) {
+                Column(
+                    Modifier
+                        // 与按钮**等宽**，只有下圆角
+                        .width(with(androidx.compose.ui.platform.LocalDensity.current) {
+                            anchorSize.width.toDp()
+                        })
+                        .clip(
+                            RoundedCornerShape(
+                                topStart = 0.dp,
+                                topEnd = 0.dp,
+                                bottomStart = radius,
+                                bottomEnd = radius,
+                            )
+                        )
+                        .background(CodeColors.PanelAlt),
+                ) {
+                    MenuRow(
                         text = "本机电池",
-                        color = if (selectedDid.isEmpty()) CodeColors.Accent else CodeColors.Text,
-                        fontSize = 12.5.sp,
+                        selected = selectedDid.isEmpty(),
+                        onClick = {
+                            expanded = false
+                            onSelect("")
+                        },
                     )
-                },
-                onClick = {
-                    expanded = false
-                    onSelect("")
-                },
-            )
-            plugs.forEach { plug ->
-                val online = liveMap[plug.did]?.transport?.let { it != "离线" } ?: false
-                DropdownMenuItem(
-                    leadingIcon = {
-                        Box(
-                            Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (online) CodeColors.Charging
-                                    else CodeColors.TextDim.copy(alpha = 0.5f),
-                                ),
-                        )
-                    },
-                    text = {
-                        Text(
+                    plugs.forEach { plug ->
+                        val online = liveMap[plug.did]?.transport?.let { it != "离线" } ?: false
+                        MenuRow(
                             text = plug.name.ifEmpty { plug.model },
-                            color = if (plug.did == selectedDid) CodeColors.Accent else CodeColors.Text,
-                            fontSize = 12.5.sp,
-                            maxLines = 1,
+                            selected = plug.did == selectedDid,
+                            dotColor = if (online) CodeColors.Charging
+                            else CodeColors.TextDim.copy(alpha = 0.5f),
+                            onClick = {
+                                expanded = false
+                                onSelect(plug.did)
+                            },
                         )
-                    },
-                    onClick = {
-                        expanded = false
-                        onSelect(plug.did)
-                    },
-                )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                }
             }
         }
+    }
+}
+
+/** 数据源面板里的一行。 */
+@Composable
+private fun MenuRow(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    dotColor: Color? = null,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = onClick,
+            )
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (dotColor != null) {
+            Box(
+                Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+            )
+            Spacer(Modifier.width(7.dp))
+        }
+        Text(
+            text = text,
+            color = if (selected) CodeColors.Accent else CodeColors.Text,
+            fontSize = 12.5.sp,
+            maxLines = 1,
+        )
     }
 }
 

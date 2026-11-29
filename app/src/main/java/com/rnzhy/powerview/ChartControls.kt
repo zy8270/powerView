@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -172,9 +173,64 @@ fun FullscreenButton(
 }
 
 /**
+ * 记录开关（顶栏齿轮左边那个）：**文字胶囊**。
+ *
+ * 纯图标（电源符号）用户看着"不得劲"，因为图标只表达"开关"、不表达"现在到底记不记录"。
+ * 文字胶囊同时给出状态与动作：记录中显示「● 记录中」（青绿底），
+ * 已停止显示「■ 已停止」（红底），点一下切换。
+ *
+ * 等价于通知栏的「停止」按钮，但**双向**：通知栏停了之后原本没有任何入口能重新开始
+ * （只能杀掉进程重开），所以这里显式补一个启动入口。
+ */
+@Composable
+fun RecordingPill(
+    recording: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val color = if (recording) CodeColors.Charging else CodeColors.Discharging
+    Row(
+        modifier = modifier
+            .height(24.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(color.copy(alpha = 0.16f))
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+                onClick = onToggle,
+            )
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // 状态点：记录中是实心圆，已停止是实心方块（和播放/停止的语义一致）
+        Box(
+            Modifier
+                .size(6.dp)
+                .clip(if (recording) CircleShape else RoundedCornerShape(1.dp))
+                .background(color),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = if (recording) "记录中" else "已停止",
+            color = color,
+            fontSize = 11.sp,
+            lineHeight = 12.sp,
+            maxLines = 1,
+            softWrap = false,
+            style = androidx.compose.ui.text.TextStyle(
+                platformStyle = androidx.compose.ui.text.PlatformTextStyle(
+                    includeFontPadding = false,
+                ),
+            ),
+        )
+    }
+}
+
+/**
  * 返回按钮：**一个「v」形折角标**，无背景块（用户明确要求 v 标，不是箭头）。
  *
- * 折角朝下、开口朝上，就是「收起」的意思。
+ * 尖一律朝左、开口朝右——这是「返回」的通用朝向：
+ * 横屏曲线全屏时它指向屏幕顶部，竖屏列表全屏时它指向屏幕左边。
  */
 @Composable
 fun BackChevronButton(
@@ -192,38 +248,7 @@ fun BackChevronButton(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        ChevronDownIcon(tint, Modifier.size(20.dp))
-    }
-}
-
-/**
- * 记录开关（顶栏齿轮左边那个）。
- *
- * 等价于通知栏的「停止」按钮，但它是**双向**的：正在记录时点击 = 停止，
- * 已停止时点击 = 重新开始记录。之前只有通知栏一个「停止」，停了之后就再没有
- * 入口能重新开始（只能杀进程重开），所以这里显式补一个启动入口。
- *
- * 配色：记录中 = 与账号图标登录态同色的青绿；已停止 = 红。
- */
-@Composable
-fun RecordingButton(
-    recording: Boolean,
-    onToggle: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val color = if (recording) CodeColors.Charging else CodeColors.Discharging
-    Box(
-        modifier = modifier
-            .size(40.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(
-                indication = null,
-                interactionSource = remember { MutableInteractionSource() },
-                onClick = onToggle,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        PowerIcon(color, Modifier.size(22.dp))
+        ChevronMarkIcon(tint, Modifier.size(20.dp))
     }
 }
 
@@ -297,7 +322,13 @@ fun IntervalPickerButton(
 // 没有 lock_open / fullscreen / fullscreen_exit / schedule，又不值得为一个图标引入
 // 40MB 的 extended 包，所以用 Canvas 画。
 
-private fun DrawScope.lockIcon(color: Color, open: Boolean, size: Size) {
+/**
+ * 锁图标。
+ *
+ * **状态语义要和按钮一致**：没锁定 = 解锁（锁梁翘起、脱离锁体），
+ * 锁定后 = 闭合（锁梁完整扣在锁体上）。之前写反了，未激活时反而画成锁住的样子。
+ */
+private fun DrawScope.lockIcon(color: Color, locked: Boolean, size: Size) {
     val w = size.width
     val h = size.height
     val stroke = w * 0.11f
@@ -309,25 +340,40 @@ private fun DrawScope.lockIcon(color: Color, open: Boolean, size: Size) {
         cornerRadius = CornerRadius(w * 0.1f),
         style = Stroke(width = stroke, cap = StrokeCap.Round),
     )
-    // 锁梁：闭合时居中，打开时右移（视觉上"翘起来"）
-    val cx = if (open) w * 0.72f else w * 0.5f
-    drawArc(
-        color = color,
-        startAngle = 180f,
-        sweepAngle = 180f,
-        useCenter = false,
-        topLeft = Offset(cx - w * 0.2f, h * 0.16f),
-        size = Size(w * 0.4f, h * 0.4f),
-        style = Stroke(width = stroke, cap = StrokeCap.Round),
-    )
-    // 左腿：开合都要画
-    drawLine(
-        color, Offset(cx - w * 0.2f, h * 0.36f), Offset(cx - w * 0.2f, h * 0.45f),
-        strokeWidth = stroke, cap = StrokeCap.Round,
-    )
-    if (!open) {
+    if (locked) {
+        // 闭合：锁梁居中扣在锁体上，左右两条腿都落到锁体
+        val cx = w * 0.5f
+        drawArc(
+            color = color,
+            startAngle = 180f,
+            sweepAngle = 180f,
+            useCenter = false,
+            topLeft = Offset(cx - w * 0.2f, h * 0.16f),
+            size = Size(w * 0.4f, h * 0.4f),
+            style = Stroke(width = stroke, cap = StrokeCap.Round),
+        )
         drawLine(
-            color, Offset(cx + w * 0.2f, h * 0.36f), Offset(cx + w * 0.2f, h * 0.45f),
+            color, Offset(cx - w * 0.2f, h * 0.36f), Offset(cx - w * 0.2f, h * 0.47f),
+            strokeWidth = stroke, cap = StrokeCap.Round,
+        )
+        drawLine(
+            color, Offset(cx + w * 0.2f, h * 0.36f), Offset(cx + w * 0.2f, h * 0.47f),
+            strokeWidth = stroke, cap = StrokeCap.Round,
+        )
+    } else {
+        // 解锁：锁梁整体右移并抬高，只有一条腿落回锁体，缺口朝左 —— 一眼看出没锁
+        val cx = w * 0.66f
+        drawArc(
+            color = color,
+            startAngle = 180f,
+            sweepAngle = 180f,
+            useCenter = false,
+            topLeft = Offset(cx - w * 0.2f, h * 0.1f),
+            size = Size(w * 0.4f, h * 0.36f),
+            style = Stroke(width = stroke, cap = StrokeCap.Round),
+        )
+        drawLine(
+            color, Offset(cx + w * 0.2f, h * 0.28f), Offset(cx + w * 0.2f, h * 0.47f),
             strokeWidth = stroke, cap = StrokeCap.Round,
         )
     }
@@ -389,34 +435,23 @@ private fun DrawScope.chevronIcon(color: Color, size: Size) {
     drawPath(path, color, style = Stroke(width = w * 0.13f, cap = StrokeCap.Round))
 }
 
-/** 电源符号：顶部留缺口的圆环 + 中间一条竖线。 */
-private fun DrawScope.powerIcon(color: Color, size: Size) {
+/**
+ * 返回用的 v 形折角标：尖朝左、开口朝右。
+ *
+ * 横屏曲线全屏时尖指向屏幕顶部，竖屏列表全屏时尖指向屏幕左边，都是「返回」的直觉朝向。
+ */
+private fun DrawScope.chevronMarkIcon(color: Color, size: Size) {
     val w = size.width
     val h = size.height
-    val stroke = w * 0.12f
-    val r = w * 0.36f
-    val cx = w / 2f
-    val cy = h / 2f + h * 0.04f
-    // 缺口留在正上方：从 305° 顺时针扫 290°，顶部空出 70°
-    drawArc(
-        color = color,
-        startAngle = 305f,
-        sweepAngle = 290f,
-        useCenter = false,
-        topLeft = Offset(cx - r, cy - r),
-        size = Size(r * 2, r * 2),
-        style = Stroke(width = stroke, cap = StrokeCap.Round),
-    )
-    // 竖线：从环顶上方一直落到圆心附近
-    drawLine(
-        color,
-        Offset(cx, cy - r * 1.45f),
-        Offset(cx, cy - r * 0.1f),
-        strokeWidth = stroke,
-        cap = StrokeCap.Round,
-    )
+    val path = Path().apply {
+        moveTo(w * 0.62f, h * 0.18f)
+        lineTo(w * 0.32f, h * 0.5f)
+        lineTo(w * 0.62f, h * 0.82f)
+    }
+    drawPath(path, color, style = Stroke(width = w * 0.13f, cap = StrokeCap.Round))
 }
 
+/** 时钟符号：空心圆 + 时针分针。 */
 private fun DrawScope.clockIcon(color: Color, size: Size) {
     val w = size.width
     val h = size.height
@@ -439,8 +474,8 @@ private fun DrawScope.clockIcon(color: Color, size: Size) {
 }
 
 @Composable
-private fun LockIcon(color: Color, open: Boolean, modifier: Modifier = Modifier) {
-    Canvas(modifier) { lockIcon(color, open, size) }
+private fun LockIcon(color: Color, locked: Boolean, modifier: Modifier = Modifier) {
+    Canvas(modifier) { lockIcon(color, locked, size) }
 }
 
 @Composable
@@ -449,13 +484,16 @@ private fun FullscreenIcon(color: Color, exit: Boolean, modifier: Modifier = Mod
 }
 
 @Composable
-private fun ChevronDownIcon(color: Color, modifier: Modifier = Modifier) {
-    Canvas(modifier) { chevronIcon(color, size) }
+private fun ChevronMarkIcon(
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier) { chevronMarkIcon(color, size) }
 }
 
 @Composable
-private fun PowerIcon(color: Color, modifier: Modifier = Modifier) {
-    Canvas(modifier) { powerIcon(color, size) }
+private fun ChevronDownIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) { chevronIcon(color, size) }
 }
 
 @Composable
