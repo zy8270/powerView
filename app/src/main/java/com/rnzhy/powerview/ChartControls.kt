@@ -188,8 +188,9 @@ fun FullscreenButton(
  * [switching] 为 true 时显示转圈动画并禁用点击——指令下发后要等设备回执，
  * 这段时间再点会发出互相矛盾的指令。转圈用图标本身的颜色，不另配一套色。
  *
- * [enabled] 为 false（没选插座数据源 / 状态未知）时按钮整体变暗且不可点：
- * 通断电是插座专属操作，电池源下它没有意义。
+ * **调用方负责只在插座数据源下渲染它**：本机电池没有可控制的开关，
+ * 电池源下这个按钮压根不该出现（不是置灰——灰按钮只会让人以为它坏了）。
+ * [on] 为 null（状态还没读到）时用中性色，仍可点击。
  */
 @Composable
 fun PlugSwitchButton(
@@ -197,25 +198,23 @@ fun PlugSwitchButton(
     switching: Boolean,
     onToggle: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
-    enabled: Boolean = true,
 ) {
-    val active = enabled && on != null
-    val color = when {
-        !active -> CodeColors.TextDim
-        on == true -> CodeColors.PowerLine      // 已通电：蓝
-        else -> CodeColors.Discharging          // 已断电：红
+    val color = when (on) {
+        true -> CodeColors.PowerLine      // 已通电：蓝
+        false -> CodeColors.Discharging   // 已断电：红
+        null -> CodeColors.TextDim        // 状态未读到：中性
     }
     Box(
         modifier = modifier
             .size(ChartControlHeight)
             .clip(RoundedCornerShape(7.dp))
             .background(
-                if (active && on == true) color.copy(alpha = 0.18f) else CodeColors.PanelAlt
+                if (on == true) color.copy(alpha = 0.18f) else CodeColors.PanelAlt
             )
             .clickable(
                 indication = null,
                 interactionSource = remember { MutableInteractionSource() },
-                enabled = active && !switching,
+                enabled = !switching,
                 onClick = { on?.let { onToggle(!it) } },
             ),
         contentAlignment = Alignment.Center,

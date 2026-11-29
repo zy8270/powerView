@@ -872,12 +872,14 @@ private fun ChartFullscreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Spacer(Modifier.weight(1f))
-                    PlugSwitchButton(
-                        on = plugSwitchOn,
-                        switching = plugSwitching,
-                        enabled = plugSource && onTogglePlugSwitch != null,
-                        onToggle = { target -> onTogglePlugSwitch?.invoke(target) },
-                    )
+                    // 电池源没有可控制的开关：整个按钮不渲染（不是置灰）
+                    if (plugSource && onTogglePlugSwitch != null) {
+                        PlugSwitchButton(
+                            on = plugSwitchOn,
+                            switching = plugSwitching,
+                            onToggle = { target -> onTogglePlugSwitch.invoke(target) },
+                        )
+                    }
                     LockButton(locked = locked, onToggle = onToggleLock)
                     FullscreenButton(fullscreen = true, onToggle = onExit)
                 }
@@ -1316,15 +1318,16 @@ private fun ChartCard(
                     onSelect = onWindowSelect,
                 )
                 Spacer(Modifier.weight(1f))
-                // 通断电按钮在锁定左边（用户要求）。只有插座数据源才有意义：
-                // 电池源下置灰不可点。
-                PlugSwitchButton(
-                    on = plugSwitchOn,
-                    switching = plugSwitching,
-                    enabled = plugSource && onTogglePlugSwitch != null,
-                    onToggle = { target -> onTogglePlugSwitch?.invoke(target) },
-                )
-                Spacer(Modifier.width(6.dp))
+                // 通断电按钮在锁定左边（用户要求）。**电池源下整个不渲染**——
+                // 本机电池没有可控制的开关，放一个灰按钮只会让人以为它坏了。
+                if (plugSource && onTogglePlugSwitch != null) {
+                    PlugSwitchButton(
+                        on = plugSwitchOn,
+                        switching = plugSwitching,
+                        onToggle = { target -> onTogglePlugSwitch.invoke(target) },
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
                 LockButton(locked = locked, onToggle = onToggleLock)
                 Spacer(Modifier.width(6.dp))
                 FullscreenButton(fullscreen = false, onToggle = onFullscreen)
