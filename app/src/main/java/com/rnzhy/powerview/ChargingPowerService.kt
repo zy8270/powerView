@@ -152,10 +152,15 @@ class ChargingPowerService : Service() {
         startInForeground(buildNotification(formatPower(PowerState.info.value)))
 
         acquireWakeLockIfNeeded()
-        // 保活只在用户没关掉「极致保活」开关时才排；关了就让系统正常回收进程
-        if (Prefs.settings.value.keepAlive) {
+        // 保活只在「开关打开」且「至少还有一个数据源在记录」时才排。
+        // 之前这里只看 keepAlive 开关，会绕过 v2.3.2 的"全关临时屏蔽"逻辑：
+        // 用户把所有设备记录都关掉后，只要服务因为任何原因重启一次，
+        // 心跳闹钟和 Job 就会被重新排上，APP 又开始被杀自动拉起。
+        if (PowerKeepAlive.shouldBeRunning(this)) {
             PowerKeepAlive.scheduleHeartbeat(this)
             PowerKeepAlive.scheduleJob(this)
+        } else {
+            PowerKeepAlive.cancelAll(this)
         }
 
         if (loopJob?.isActive != true) {
@@ -461,13 +466,26 @@ class ChargingPowerService : Service() {
         return joinLine("本机电池", state, power)
     }
 
+    /**
+     * 拼成 `设备 状态 数字W` 一行，格式（用户指定）：
+     * `本机电池 放电 3W`、`热水器 已通电 2003W`。
+     *
+     * - 设备名 / 状态 / 功率之间各一个**普通空格**；
+     * - 数字和单位 `W` 之间**不留空格**。
+     *
+     * 之前试过 U+2002（半角宽空格）想让数字左侧的间隙更大，但通知栏字体
+     * 不一定有这个字形：缺字形时它退化成零宽，结果「放电」和数字直接粘在
+     * 一起，比普通空格更糟（用户实测反馈）。所以只用最普通的 U+0020。
+     */
     private fun joinLine(device: String, state: String, powerW: Float?): String {
         val powerText = when {
-            powerW == null || powerW.isNaN() -> "-- W"
-            powerW < 10f -> String.format(Locale.US, "%.1f W", powerW)
-            else -> String.format(Locale.US, "%.0f W", powerW)
+            powerW == null || powerW.isNaN() -> "--W"
+            powerW < 10f -> String.format(Locale.US, "%.1f", powerW) + "W"
+            else -> String.format(Locale.US, "%.0f", powerW) + "W"
         }
-        return listOf(device, state, powerText).filter { it.isNotEmpty() }.joinToString(" ")
+        return listOf(device, state, powerText)
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
     }
 
     // ---------------------------------------------------------------- 保活

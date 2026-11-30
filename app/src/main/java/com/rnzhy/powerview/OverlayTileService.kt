@@ -11,7 +11,7 @@ import android.widget.Toast
 import androidx.annotation.RequiresApi
 
 /**
- * 控制中心（快捷设置）里的「功率计悬浮窗」开关。
+ * 控制中心（快捷设置）里的「功率悬浮窗」开关。
  *
  * 点击行为与通知栏里那个悬浮窗按钮完全一致：**切换** `Prefs.overlayEnabled`。
  * 悬浮窗开着时磁贴是高亮（STATE_ACTIVE）的，关掉变回未激活——
@@ -56,7 +56,7 @@ class OverlayTileService : TileService() {
         val tile: Tile = qsTile ?: return
         val on = Prefs.settings.value.overlayEnabled
         tile.state = if (on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = "功率计悬浮窗"
+        tile.label = "功率悬浮窗"
         // 状态描述：部分 ROM 会在磁贴下方显示
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = if (on) "已开启" else "已关闭"
