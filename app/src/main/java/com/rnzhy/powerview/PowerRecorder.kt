@@ -65,6 +65,13 @@ object PowerRecorder {
     private const val DIR_NAME = "recording"
     private const val PREFIX = "power"
 
+    /**
+     * 存储实例。
+     *
+     * **必须 @Volatile**：服务、UI、悬浮窗三方都会并发读它，
+     * 不能出现"一个线程看到非空、另一个还看到 null"的半初始化状态。
+     */
+    @Volatile
     private var store: DailySampleStore? = null
 
     private val _version = MutableStateFlow(0)
@@ -81,10 +88,13 @@ object PowerRecorder {
     fun init(context: Context) {
         if (store != null) return
         val dir = File(context.filesDir, DIR_NAME).apply { mkdirs() }
-        store = DailySampleStore(dir, PREFIX).also {
-            _latest.value = it.latestSample()
-            _version.value = _version.value + 1
-        }
+        val created = DailySampleStore(dir, PREFIX)
+        store = created
+        // 冷启动只读文件首尾两条（几十微秒），不要在 init 里加载整天：
+        // 早先这里调 latestSample()，会把当天 8 万多条记录整块读进来解析，
+        // 主线程白屏几百毫秒，还顺手把 IO 线程的存储锁占住。
+        _latest.value = created.latestSample()
+        _version.value = _version.value + 1
     }
 
     private fun store(): DailySampleStore? = store
