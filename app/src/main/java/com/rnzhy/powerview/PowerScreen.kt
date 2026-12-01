@@ -276,15 +276,16 @@ fun PowerScreen(
     // 手势结束才落盘，否则每帧一次 SharedPreferences 写入会明显掉帧。
     var windowMs by remember { mutableLongStateOf(settings.windowMs) }
     LaunchedEffect(settings.windowMs) { windowMs = settings.windowMs }
-    // 锁定 = 曲线定格（数据停在 lockAnchorMs 那一刻，手势只做读数）；
+    // 锁定 = **只禁止左右拖动/双指缩放**，曲线本身照常走：
+    //   - 锁定时本来就在实时（panOffset = 0）→ 继续跟着最新数据往前走，只是滑不动；
+    //   - 锁定时正在翻历史（panOffset > 0）→ 窗口**绝对时间钉死**（[frozenEndMs]），
+    //     新数据不会改变曲线的长度和坐标，免得读历史时画面一直往右爬。
     // 全屏 = 横屏大图。
     var locked by remember { mutableStateOf(false) }
-    var lockAnchorMs by remember { mutableLongStateOf(0L) }
+    // 锁定在历史里时的窗口右端点（绝对墙钟）；0 = 没冻结（实时跟随）
+    var frozenEndMs by remember { mutableLongStateOf(0L) }
     // 全屏时自动上的锁：退出全屏要撤掉，不能影响竖屏状态。
-    // 还要记住进全屏前的 panOffset——否则自动锁解除时会被算成"锁了很久"，
-    // 画面一下子跳到历史里。
     var fullscreenAutoLocked by remember { mutableStateOf(false) }
-    var panBeforeFullscreen by remember { mutableLongStateOf(0L) }
     var fullscreen by remember { mutableStateOf(false) }
     // 列表视图的全屏（纵向铺满整屏的表格，不转横屏）
     var listFullscreen by remember { mutableStateOf(false) }
@@ -300,16 +301,18 @@ fun PowerScreen(
      * 停摆后自动回到实时。
      *
      * 规则（用户要求）：
-     * - 未锁定：左右滑动松手后开始计时，超时无操作就回实时；
-     * - 锁定：曲线定格且**不计时**（一直停在你锁定的那一刻）；
-     * - 解锁后重新开始计时，超时无操作才回实时；
+     * - 拖动进历史之后开始计时，超时无操作就回实时；
+     * - 锁定不重置计时：锁定时若本来就在看历史，计时照走（时间到就回实时，
+     *   锁定状态保留）；锁定时若本来就在实时，没有可恢复的东西，自然不计时；
      * - 设置里可以选 1 / 3 / 5 / 10 分钟，或「不自动恢复」。
      */
-    LaunchedEffect(locked, panOffsetMs, interactionTick, settings.autoRestore) {
+    LaunchedEffect(panOffsetMs, interactionTick, settings.autoRestore) {
         if (settings.autoRestore == AutoRestore.NEVER) return@LaunchedEffect
-        // 锁定中定格不计时；已经在实时就没什么可恢复的
-        if (locked || panOffsetMs <= 0L) return@LaunchedEffect
+        // 已经在实时就没什么可恢复的
+        if (panOffsetMs <= 0L) return@LaunchedEffect
         delay(settings.autoRestore.minutes * 60_000L)
+        // 回到实时：解冻窗口，锁定（如果开着）继续只锁手势
+        frozenEndMs = 0L
         panOffsetMs = 0L
     }
 
@@ -317,22 +320,19 @@ fun PowerScreen(
         initialValue = ChartData(emptyList(), 0, 0, ChartEnergy(0.0, 0.0), emptyList()),
         windowMs,
         panOffsetMs,
+        frozenEndMs,
         recorderVersion,
         plugVersion,
         activePlug?.did,
-        locked,
-        lockAnchorMs,
     ) {
         // 查询必须走 IO 线程：queryRange / energyBetween 要扫当天的全部原始记录，
         // 记录攒到几万条时在主线程做会直接卡死 UI（表现就是"App 突然卡住然后闪退"）。
         val data = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            // 锁定时"现在"停在锁定那一刻，曲线不再往前走
-            val now = if (locked) lockAnchorMs else System.currentTimeMillis()
-            val end = now - panOffsetMs
+            // 冻结（锁定在历史里）时右端点是固定的绝对时刻；否则跟着"现在"走
+            val end = if (frozenEndMs > 0L) frozenEndMs else System.currentTimeMillis() - panOffsetMs
             val start = end - windowMs
-            // 锁定后不能走 query()（那个会一直取到记录末尾，曲线还是会往前爬），
-            // 必须用带右端点的 queryRange 把窗口真正钉死。
-            val live = panOffsetMs == 0L && !locked
+            // 实时 = 右端点就在"现在"、且没有冻结：查询可以一直取到记录末尾
+            val live = frozenEndMs <= 0L && panOffsetMs == 0L
             val plug = activePlug
             if (plug == null) {
                 ChartData(
@@ -365,26 +365,59 @@ fun PowerScreen(
 
     // 曲线底部提示：把"多久回到实时"直接写出来，用户不用猜
     val chartHint = when {
+        // 锁在历史里：手势被禁，但自动恢复的计时照走（回到实时后锁仍然保留）
+        locked && panOffsetMs > 0L && settings.autoRestore != AutoRestore.NEVER ->
+            "已锁定 · ${settings.autoRestore.minutes} 分钟回到实时"
+        locked -> "已锁定 · 滑动读数"
         settings.autoRestore == AutoRestore.NEVER -> "← 拖动查看历史 · 双指缩放 →"
         panOffsetMs > 0L -> "${settings.autoRestore.minutes} 分钟无操作回到实时"
         else -> "← 拖动查看历史 · 双指缩放 →"
     }
 
+    /**
+     * 上锁 / 解锁。
+     *
+     * 锁定**只禁止左右拖动和双指缩放**，曲线该走还走：
+     * - 在实时上锁：什么都不用记，曲线继续跟着最新数据刷新；
+     * - 在历史里上锁：把当前窗口右端点记成绝对时刻 [frozenEndMs]，之后新样本
+     *   不会把画面往右挤（否则读历史时坐标一直在变），锁定期间窗口长度和坐标都不动。
+     * 解锁时把冻结的那段历史折算回 panOffset，画面不跳。
+     */
     fun toggleLock() {
         // 用户手动点过锁定按钮，就不再算"全屏自动锁"，退出全屏也不会替他解锁
         fullscreenAutoLocked = false
         if (locked) {
-            // 解锁：曲线先停在锁定时的那个时段，再由自动恢复计时决定多久之后回到实时
-            // ——用户要的是"解锁后 N 分钟无操作才恢复"，不是一解锁就跳回最新。
-            // 偏移量 = 锁定前就在看的偏移 + 锁定了多久：锁定时可能正在翻历史，
-            // 只加"锁定期间流逝的时间"才不会让画面突然往前跳一段。
+            // 解锁：冻结着的窗口折回"相对现在"的偏移量，视觉上完全不动，
+            // 之后由自动恢复计时决定多久回到实时。
+            if (frozenEndMs > 0L) {
+                panOffsetMs = (System.currentTimeMillis() - frozenEndMs)
+                    .coerceIn(0L, maxPanMs)
+                frozenEndMs = 0L
+            }
             locked = false
-            panOffsetMs = (panOffsetMs + (System.currentTimeMillis() - lockAnchorMs))
-                .coerceIn(0L, maxPanMs)
         } else {
-            // 上锁：记住此刻的墙钟时间，数据查询以它为终点 => 曲线真正定格
-            lockAnchorMs = System.currentTimeMillis()
+            // 在历史里上锁才需要冻结；实时上锁保持跟随
+            frozenEndMs = if (panOffsetMs > 0L) System.currentTimeMillis() - panOffsetMs else 0L
             locked = true
+        }
+        interactionTick++
+    }
+
+    /**
+     * 切换曲线时长（时间选择器的预设档）。
+     *
+     * **锁定时切时长 = 立刻看所选时长的最新一段**：锁定只锁手势，换时长后窗口右端
+     * 立刻回到"现在"，显示刚刚过去的这段（否则锁在历史里选 1 小时，看到的还是
+     * 一小时前的那一小时）。锁本身保留，曲线仍随时间前进。
+     *
+     * 未锁定时保持原有行为：只改窗口长度，正在看的历史时段不被打断。
+     */
+    fun selectWindow(ms: Long) {
+        windowMs = ms.coerceIn(Prefs.MIN_WINDOW_MS, Prefs.MAX_WINDOW_MS)
+        if (locked && (frozenEndMs > 0L || panOffsetMs > 0L)) {
+            // 解冻并回到实时：新时长以当前时刻为右端点
+            frozenEndMs = 0L
+            panOffsetMs = 0L
         }
         interactionTick++
     }
@@ -402,7 +435,7 @@ fun PowerScreen(
                     raw
                 } else {
                     snapIntoData(
-                        now = if (locked) lockAnchorMs else System.currentTimeMillis(),
+                        now = System.currentTimeMillis(),
                         panOffsetMs = raw,
                         windowMs = windowMs,
                         ranges = chartData.ranges,
@@ -579,20 +612,18 @@ fun PowerScreen(
                                 locked = locked,
                                 onToggleLock = { toggleLock() },
                                 onFullscreen = {
-                                    // 进全屏自动定格：大图本来就是为了读数，
-                                    // 曲线继续往前爬反而不好看。只影响全屏，退出时撤销。
-                                    panBeforeFullscreen = panOffsetMs
+                                    // 进全屏自动上锁（只是禁止拖动，曲线照常走）；
+                                    // 这个锁只属于全屏，退出时撤销，不影响竖屏状态。
                                     if (!locked) {
-                                        lockAnchorMs = System.currentTimeMillis()
+                                        frozenEndMs =
+                                            if (panOffsetMs > 0L) System.currentTimeMillis() - panOffsetMs
+                                            else 0L
                                         locked = true
                                         fullscreenAutoLocked = true
                                     }
                                     fullscreen = true
                                 },
-                                onWindowSelect = { ms ->
-                                    windowMs = ms.coerceIn(Prefs.MIN_WINDOW_MS, Prefs.MAX_WINDOW_MS)
-                                    interactionTick++
-                                },
+                                onWindowSelect = { ms -> selectWindow(ms) },
                                 onGesture = { onChartGesture(it) },
                                 hint = chartHint,
                             )
@@ -662,19 +693,20 @@ fun PowerScreen(
                 onToggleLock = { toggleLock() },
                 onExit = {
                     // 全屏自动上的锁在这里撤掉；用户自己在全屏里点过锁就保留。
-                    // panOffset 还原成进全屏前的值，别把"在全屏里待的时间"当成翻页。
                     if (fullscreenAutoLocked) {
+                        // 全屏期间可能冻结过历史窗口，退出时折回相对偏移，画面不跳
+                        if (frozenEndMs > 0L) {
+                            panOffsetMs = (System.currentTimeMillis() - frozenEndMs)
+                                .coerceIn(0L, maxPanMs)
+                            frozenEndMs = 0L
+                        }
                         locked = false
                         fullscreenAutoLocked = false
-                        panOffsetMs = panBeforeFullscreen.coerceIn(0L, maxPanMs)
                         interactionTick++
                     }
                     fullscreen = false
                 },
-                onWindowSelect = { ms ->
-                    windowMs = ms.coerceIn(Prefs.MIN_WINDOW_MS, Prefs.MAX_WINDOW_MS)
-                    interactionTick++
-                },
+                onWindowSelect = { ms -> selectWindow(ms) },
                 onGesture = { onChartGesture(it) },
                 hint = chartHint,
                 plugSwitchOn = plugLive?.switchOn,

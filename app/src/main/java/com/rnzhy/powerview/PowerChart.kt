@@ -129,8 +129,9 @@ sealed interface ChartGesture {
  *
  * 手势全部在内部识别，再通过 [onGesture] / [onInspect] 抛给外部改状态：
  * - 未锁定：单指左右拖动平移窗口，双指捏合缩放窗口长度；
- * - 已锁定（[locked]）：曲线完全静止，单指滑动只做"读数"——气泡跟随手指，
- *   并画出细虚线十字标出取的是哪个点；松手后气泡保留（外部计时决定何时消失）。
+ * - 已锁定（[locked]）：**只禁止左右拖动和双指缩放**，曲线本身照常随时间前进；
+ *   单指按下/滑动只做"读数"——气泡跟随手指，并画出细虚线十字标出取的是哪个点，
+ *   松手后气泡保留。
  *
  * 传入的 [samples] 是**原始值**，所有电压/电流/功率都按 [scale] 在绘制时换算，
  * 因此切换 mA / 双电芯开关只会整体等比缩放，不会污染历史数据。
@@ -184,11 +185,11 @@ fun PowerChart(
     // 绘图区在窗口里的绝对位置：气泡用 Popup 画，必须换算成屏幕坐标
     var plotOrigin by remember { mutableStateOf(Offset.Zero) }
 
-    // 未锁定时单击弹出的气泡 5 秒后自动消失；锁定态的气泡一直留着（读数用），
-    // 直到用户解锁或重新点别的点。
-    LaunchedEffect(bubble, locked) {
+    // 未锁定（或锁定但在实时）单击弹出的气泡 5 秒后自动消失；
+    // 锁定且窗口冻结在历史里时气泡一直留着（曲线不动，读数有意义）。
+    LaunchedEffect(bubble, locked, panOffsetMs) {
         val current = bubble ?: return@LaunchedEffect
-        if (locked) return@LaunchedEffect
+        if (locked && panOffsetMs > 0L) return@LaunchedEffect
         kotlinx.coroutines.delay(BUBBLE_TIMEOUT_MS)
         if (bubble === current) bubble = null
     }
@@ -208,6 +209,13 @@ fun PowerChart(
             bubble = null
             currentOnInspect(null)
         }
+    }
+
+    // 窗口长度变了（切时长 / 双指缩放），旧气泡记的是旧窗口里的那个点，
+    // 坐标已经对不上新曲线了，直接收掉，别让它停在错位置上报错读数。
+    LaunchedEffect(windowMs) {
+        bubble = null
+        currentOnInspect(null)
     }
 
     // 画哪些曲线：功率常驻 + 勾选的指标
@@ -590,8 +598,9 @@ fun PowerChart(
                         }
                     }
 
-                    // 最新点光标：只在跟随时画（锁定/回看历史时"最新"不在窗口里，画出来会误导）
-                    if (!locked && panOffsetMs == 0L) {
+                    // 最新点光标：只在跟随时画（回看历史时"最新"不在窗口里，画出来会误导）。
+                    // 锁定不再意味着定格——实时上锁时曲线仍在往前走，光标照画。
+                    if (panOffsetMs == 0L) {
                         latestSample?.let { s ->
                             val x = xOf(s.timestamp)
                             drawLine(
@@ -666,11 +675,10 @@ fun PowerChart(
                 fontFamily = FontFamily.Monospace,
                 maxLines = 1,
             )
+            // 提示文案完全由外部生成（锁定 / 自动恢复倒计时都在那边的 chartHint 里），
+            // 这里只按锁定态换个高亮色。
             Text(
-                text = when {
-                    locked -> "已锁定 · 滑动读数"
-                    else -> hint
-                },
+                text = hint,
                 color = if (locked) CodeColors.LevelLine else CodeColors.Comment,
                 fontSize = 9.sp,
                 maxLines = 1,
