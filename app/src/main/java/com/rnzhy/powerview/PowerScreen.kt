@@ -279,11 +279,14 @@ fun PowerScreen(
     // 锁定 = **只禁止左右拖动/双指缩放**，曲线本身照常走：
     //   - 锁定时本来就在实时（panOffset = 0）→ 继续跟着最新数据往前走，只是滑不动；
     //   - 锁定时正在翻历史（panOffset > 0）→ 窗口**绝对时间钉死**（[frozenEndMs]），
-    //     新数据不会改变曲线的长度和坐标，免得读历史时画面一直往右爬。
+    //     新数据不会改变曲线的长度和坐标，锁定期间永远不动。
     // 全屏 = 横屏大图。
     var locked by remember { mutableStateOf(false) }
     // 锁定在历史里时的窗口右端点（绝对墙钟）；0 = 没冻结（实时跟随）
     var frozenEndMs by remember { mutableLongStateOf(0L) }
+    // 锁定期间"最后一次看数据"的时刻。计时器只用于**解锁那一刻**的判定：
+    // 时限内解锁停在历史，超时解锁直接回最新（见 [toggleLock]）。
+    var lockIdleAtMs by remember { mutableLongStateOf(0L) }
     // 全屏时自动上的锁：退出全屏要撤掉，不能影响竖屏状态。
     var fullscreenAutoLocked by remember { mutableStateOf(false) }
     var fullscreen by remember { mutableStateOf(false) }
@@ -298,22 +301,26 @@ fun PowerScreen(
     var interactionTick by remember { mutableIntStateOf(0) }
 
     /**
-     * 停摆后自动回到实时。
+     * 停摆后自动回到实时（**只对未锁定生效**）。
      *
-     * 规则（用户要求）：
-     * - 拖动进历史之后开始计时，超时无操作就回实时；
-     * - 锁定不重置计时：锁定时若本来就在看历史，计时照走（时间到就回实时，
-     *   锁定状态保留）；锁定时若本来就在实时，没有可恢复的东西，自然不计时；
+     * - 未锁定：拖动进历史后开始计时，超时无操作就回实时；
+     * - **锁定期间永不自动回实时**——看历史记录时加了锁，曲线就该定在那儿不动。
+     *   锁定期间的那个计时器只决定解锁那一刻跳不跳最新（见 [toggleLock]）；
      * - 设置里可以选 1 / 3 / 5 / 10 分钟，或「不自动恢复」。
      */
-    LaunchedEffect(panOffsetMs, interactionTick, settings.autoRestore) {
+    LaunchedEffect(locked, panOffsetMs, interactionTick, settings.autoRestore) {
+        // 锁定中定格不动，绝不自动弹回实时
+        if (locked) return@LaunchedEffect
         if (settings.autoRestore == AutoRestore.NEVER) return@LaunchedEffect
         // 已经在实时就没什么可恢复的
         if (panOffsetMs <= 0L) return@LaunchedEffect
         delay(settings.autoRestore.minutes * 60_000L)
-        // 回到实时：解冻窗口，锁定（如果开着）继续只锁手势
-        frozenEndMs = 0L
         panOffsetMs = 0L
+    }
+
+    /** 锁定期间每次看气泡都重置计时器（用户每看一次数据，时限重新开始）。 */
+    fun onInspectSample(sample: PowerSample?) {
+        if (locked && sample != null) lockIdleAtMs = System.currentTimeMillis()
     }
 
     val chartData by produceState(
@@ -363,11 +370,25 @@ fun PowerScreen(
         (chartData.spanMinutes * 60_000L - windowMs).coerceAtLeast(0L)
     }
 
+    /** 解锁去向：时限内看过数据就留在历史那一段，超时则回最新（全屏退出也用它）。 */
+    fun offsetOnUnlock(): Long {
+        val now = System.currentTimeMillis()
+        // 冻结着的历史窗口折回相对偏移，视觉上完全不动
+        val keepOffset = if (frozenEndMs > 0L) {
+            (now - frozenEndMs).coerceIn(0L, maxPanMs)
+        } else {
+            panOffsetMs
+        }
+        val timedOut = settings.autoRestore != AutoRestore.NEVER &&
+            now - lockIdleAtMs >= settings.autoRestore.minutes * 60_000L
+        return if (timedOut) 0L else keepOffset
+    }
+
     // 曲线底部提示：把"多久回到实时"直接写出来，用户不用猜
     val chartHint = when {
-        // 锁在历史里：手势被禁，但自动恢复的计时照走（回到实时后锁仍然保留）
+        // 锁在历史里：曲线定死不动；时限内看数据会重置计时，超时解锁才回最新
         locked && panOffsetMs > 0L && settings.autoRestore != AutoRestore.NEVER ->
-            "已锁定 · ${settings.autoRestore.minutes} 分钟回到实时"
+            "已锁定 · 看数据重置计时 · 超时解锁回实时"
         locked -> "已锁定 · 滑动读数"
         settings.autoRestore == AutoRestore.NEVER -> "← 拖动查看历史 · 双指缩放 →"
         panOffsetMs > 0L -> "${settings.autoRestore.minutes} 分钟无操作回到实时"
@@ -377,27 +398,28 @@ fun PowerScreen(
     /**
      * 上锁 / 解锁。
      *
-     * 锁定**只禁止左右拖动和双指缩放**，曲线该走还走：
-     * - 在实时上锁：什么都不用记，曲线继续跟着最新数据刷新；
-     * - 在历史里上锁：把当前窗口右端点记成绝对时刻 [frozenEndMs]，之后新样本
-     *   不会把画面往右挤（否则读历史时坐标一直在变），锁定期间窗口长度和坐标都不动。
-     * 解锁时把冻结的那段历史折算回 panOffset，画面不跳。
+     * 锁定**只禁止左右拖动和双指缩放**：
+     * - 在实时上锁：曲线继续跟着最新数据刷新；
+     * - 在历史里上锁：把当前窗口右端点记成绝对时刻 [frozenEndMs]，曲线定死不动，
+     *   **不会因为超时自动弹回实时**（看历史时加锁就该停在那儿）。
+     *
+     * 解锁时按"锁定期间有没有在时限内看数据"决定去向（[lockIdleAtMs] 是最后一次看数据的时刻，
+     * 上锁时先初始化为锁定时刻）：
+     * - 时限内看过数据 → 停在历史那一段（冻结端点折回 panOffset，画面不跳）；
+     * - 超过时限没操作 → 直接回最新，按时间选择器当前的时长展示。
      */
     fun toggleLock() {
         // 用户手动点过锁定按钮，就不再算"全屏自动锁"，退出全屏也不会替他解锁
         fullscreenAutoLocked = false
         if (locked) {
-            // 解锁：冻结着的窗口折回"相对现在"的偏移量，视觉上完全不动，
-            // 之后由自动恢复计时决定多久回到实时。
-            if (frozenEndMs > 0L) {
-                panOffsetMs = (System.currentTimeMillis() - frozenEndMs)
-                    .coerceIn(0L, maxPanMs)
-                frozenEndMs = 0L
-            }
+            // 解锁去向由计时器决定：时限内看过数据停在历史，超时直接回最新
+            panOffsetMs = offsetOnUnlock()
+            frozenEndMs = 0L
             locked = false
         } else {
             // 在历史里上锁才需要冻结；实时上锁保持跟随
             frozenEndMs = if (panOffsetMs > 0L) System.currentTimeMillis() - panOffsetMs else 0L
+            lockIdleAtMs = System.currentTimeMillis()
             locked = true
         }
         interactionTick++
@@ -618,6 +640,7 @@ fun PowerScreen(
                                         frozenEndMs =
                                             if (panOffsetMs > 0L) System.currentTimeMillis() - panOffsetMs
                                             else 0L
+                                        lockIdleAtMs = System.currentTimeMillis()
                                         locked = true
                                         fullscreenAutoLocked = true
                                     }
@@ -625,6 +648,7 @@ fun PowerScreen(
                                 },
                                 onWindowSelect = { ms -> selectWindow(ms) },
                                 onGesture = { onChartGesture(it) },
+                                onInspect = { onInspectSample(it) },
                                 hint = chartHint,
                             )
                         }
@@ -694,12 +718,9 @@ fun PowerScreen(
                 onExit = {
                     // 全屏自动上的锁在这里撤掉；用户自己在全屏里点过锁就保留。
                     if (fullscreenAutoLocked) {
-                        // 全屏期间可能冻结过历史窗口，退出时折回相对偏移，画面不跳
-                        if (frozenEndMs > 0L) {
-                            panOffsetMs = (System.currentTimeMillis() - frozenEndMs)
-                                .coerceIn(0L, maxPanMs)
-                            frozenEndMs = 0L
-                        }
+                        // 去向和手动解锁一致：时限内看过数据留在历史，超时回最新
+                        panOffsetMs = offsetOnUnlock()
+                        frozenEndMs = 0L
                         locked = false
                         fullscreenAutoLocked = false
                         interactionTick++
@@ -708,6 +729,7 @@ fun PowerScreen(
                 },
                 onWindowSelect = { ms -> selectWindow(ms) },
                 onGesture = { onChartGesture(it) },
+                onInspect = { onInspectSample(it) },
                 hint = chartHint,
                 plugSwitchOn = plugLive?.switchOn,
                 plugSwitching = plugSwitching,
@@ -804,6 +826,8 @@ private fun ChartFullscreen(
     onWindowSelect: (Long) -> Unit,
     onGesture: (ChartGesture) -> Unit,
     hint: String,
+    /** 锁定期间手指看数据时上报（外部据此重置"解锁是否回实时"的计时）。 */
+    onInspect: (PowerSample?) -> Unit = {},
     plugSwitchOn: Boolean? = null,
     plugSwitching: Boolean = false,
     onTogglePlugSwitch: ((Boolean) -> Unit)? = null,
@@ -903,6 +927,7 @@ private fun ChartFullscreen(
                         locked = locked,
                         plotHeight = null,
                         onGesture = onGesture,
+                        onInspect = onInspect,
                         modifier = Modifier.fillMaxSize(),
                         plugSource = plugSource,
                         hint = hint,
@@ -1327,6 +1352,8 @@ private fun ChartCard(
     onWindowSelect: (Long) -> Unit,
     onGesture: (ChartGesture) -> Unit,
     hint: String,
+    /** 锁定期间手指看数据时上报（外部据此重置"解锁是否回实时"的计时）。 */
+    onInspect: (PowerSample?) -> Unit = {},
     /** 曲线是否响应手势/弹气泡（被别的页面盖住时置 false）。 */
     interactive: Boolean = true,
     /** 插座开关状态（null = 未知/非插座源），供控制条上的通断电按钮用。 */
@@ -1389,6 +1416,7 @@ private fun ChartCard(
                 metrics = metrics,
                 locked = locked,
                 onGesture = onGesture,
+                onInspect = onInspect,
                 modifier = Modifier.fillMaxWidth(),
                 plugSource = plugSource,
                 hint = hint,
