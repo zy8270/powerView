@@ -113,7 +113,7 @@ class MainActivity : ComponentActivity() {
                 val aodSettings by Prefs.settings.collectAsState()
                 val aodPlugLive by PlugManager.live.collectAsState()
                 val aodPlug = aodPlugLive[aodSettings.miActiveDid]
-                val aodPower: Double = aodPlug?.reading?.powerW?.takeUnless { it.isNaN() }?.toDouble()
+                val aodPower: Double = aodPlug?.reading?.displayPowerW()?.toDouble()
                     ?: liveInfo?.powerW
                     ?: 0.0
                 val aodCharging = if (aodSettings.miActiveDid.isNotEmpty()) {

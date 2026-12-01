@@ -1261,8 +1261,8 @@ private fun PlugHeadline(
     onClick: () -> Unit,
 ) {
     // 采样还没回来时用最近一条落盘记录兜底显示
-    val powerText = live?.reading?.let {
-        if (it.powerW.isNaN()) "--.--" else String.format(Locale.US, "%.2f", it.powerW)
+    val powerText = live?.reading?.displayPowerW()?.let {
+        String.format(Locale.US, "%.2f", it)
     } ?: fallbackSample?.let {
         String.format(Locale.US, "%.2f", it.rawPowerW)
     } ?: "--.--"

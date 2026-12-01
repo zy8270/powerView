@@ -128,7 +128,21 @@ data class PlugReading(
     val rawVoltage: Int,
     val rawCurrent: Int,
     val rawPower: Int,
-)
+) {
+    /**
+     * 可展示的功率（W），没有则为 null。
+     *
+     * 有些带计量的插座 spec 里**没有 `electric-power` 属性**（只有电压/电流，
+     * 如部分计量插座固件），此时 [powerW] 恒为 NaN。这种设备用 U×I 现算：
+     * 两个读数都有效时乘积就是真实功率，比一直显示 `--W` 有用得多。
+     */
+    fun displayPowerW(): Float? {
+        if (!powerW.isNaN()) return powerW
+        if (voltageV.isNaN() || currentA.isNaN()) return null
+        if (voltageV <= 0f) return null
+        return voltageV * currentA
+    }
+}
 
 /**
  * 刻度自动定标。

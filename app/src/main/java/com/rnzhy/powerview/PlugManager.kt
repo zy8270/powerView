@@ -88,9 +88,13 @@ object PlugManager {
 
     fun recorder(did: String): PlugRecorder =
         synchronized(recorders) {
-            recorders.getOrPut(did) {
-                PlugRecorder(did).also { appContext?.let { ctx -> it.init(ctx) } }
-            }
+            val rec = recorders.getOrPut(did) { PlugRecorder(did) }
+            // 每次都补一次 init：如果这个实例是在 PlugManager.init() 之前被
+            // 创建并缓存的，它的 store 会一直是 null，lastSample() 永远返回
+            // null——通知栏/悬浮窗的兜底就彻底失效（表现为永远 `--`）。
+            // PlugRecorder.init 内部有 store != null 的短路，重复调用无代价。
+            appContext?.let { ctx -> rec.init(ctx) }
+            rec
         }
 
     // ---------------------------------------------------------------- 设备发现
@@ -143,7 +147,10 @@ object PlugManager {
                 // 用户关掉了这台设备的记录：**完全不发网络请求**（省电的关键），
                 // 但保留它的记录文件与设备清单，重新打开立刻恢复采样。
                 if (!Prefs.isPlugRecording(device.did)) continue
-                sampleOnce(device)
+                // 单台设备出错绝不能带走整个循环：旧版没有这层保护，一次
+                // JSON 解析 / 刻度换算异常就让采样协程静默结束，所有插座从此
+                // 永远停在最后一帧（界面和通知栏都变成 `--`），只能杀进程恢复。
+                runCatching { sampleOnce(device) }
             }
             val interval = Prefs.settings.value.sampleRate.intervalMs
             val elapsed = System.currentTimeMillis() - started
@@ -259,6 +266,9 @@ object PlugManager {
             rawCurrent = rawCurrent,
             rawPower = rawPower,
         )
+        // 没有 electric-power 属性的设备用 U×I 现算（见 PlugReading.displayPowerW）：
+        // 否则界面和通知栏永远是 --W，曲线也只会记一条 0 的直线
+        val effectivePowerW = reading.displayPowerW()
         val temperature = if (rawTemp >= 0 && rawTemp < 255) rawTemp.toFloat() else Float.NaN
 
         pushLive(
@@ -282,8 +292,8 @@ object PlugManager {
             // 哨兵，否则放电电流会被误判成"不支持"）
             voltageMv = if (reading.voltageV.isNaN()) PowerSample.UNSUPPORTED else (reading.voltageV * 1000).toInt(),
             currentUa = if (reading.currentA.isNaN()) PowerSample.UNSUPPORTED else (reading.currentA * 1_000_000).toInt(),
-            powerW = if (reading.powerW.isNaN()) 0f else reading.powerW,
-            switchOn = switchOn ?: (reading.powerW > 0.5f),
+            powerW = effectivePowerW ?: 0f,
+            switchOn = switchOn ?: ((effectivePowerW ?: 0f) > 0.5f),
             temperatureC = temperature,
         )
         _version.value = _version.value + 1

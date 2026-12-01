@@ -69,22 +69,41 @@ object MiSpec {
     private val mutex = Mutex()
     private val cache = HashMap<String, PlugProfile?>()
 
-    /** 拿设备画像；网络失败或无计量属性返回 null。 */
+    /**
+     * 拿设备画像；网络失败或无计量属性返回 null。
+     *
+     * **只有"确认没有计量能力"才缓存 null**（v2.3.6）：旧版把网络失败也写进
+     * 缓存，一次断网 / 超时就让这个型号在**整个进程生命周期**里再也采不到数据
+     * ——插座一直显示 `--`、曲线不动，只有杀掉进程才恢复。网络失败不缓存，
+     * 下一次采样自然重试。
+     */
     suspend fun profileFor(urn: String): PlugProfile? = mutex.withLock {
         if (cache.containsKey(urn)) return@withLock cache[urn]
-        val profile = withContext(Dispatchers.IO) {
-            runCatching { fetch(urn) }.getOrNull()
+        // fetch 返回三态：画像 / 明确无计量（null，可缓存）/ 拉取失败（异常，不缓存）
+        val fetched = withContext(Dispatchers.IO) {
+            runCatching { fetch(urn) }
         }
+        if (fetched.isFailure) return@withLock null
+        val profile = fetched.getOrNull()
         cache[urn] = profile
         profile
     }
 
+    /**
+     * 拉取并解析一个型号的 spec。
+     *
+     * 返回 null 表示**拉到了、但这个型号确实没有功率计量**（可以安全缓存）；
+     * 网络 / HTTP / JSON 异常一律抛出，由 [profileFor] 判定为"这次失败、别缓存"。
+     */
     private fun fetch(urn: String): PlugProfile? {
         val conn = (URL(API + urn)).openConnection() as HttpURLConnection
         try {
             conn.connectTimeout = 8000
             conn.readTimeout = 8000
-            if (conn.responseCode != 200) return null
+            // 非 200 是"这次没拿到"（限流、5xx、断网代理页），不是"设备无计量"
+            if (conn.responseCode != 200) {
+                throw IllegalStateException("miot-spec HTTP ${conn.responseCode} for $urn")
+            }
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             return parse(urn, JSONObject(body))
         } finally {

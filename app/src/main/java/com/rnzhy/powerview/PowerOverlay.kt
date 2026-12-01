@@ -267,10 +267,9 @@ class PowerOverlay(private val context: Context) {
         val charging: Boolean
         if (activeDid.isNotEmpty()) {
             val reading = PlugManager.live.value[activeDid]?.reading
-            power = when {
-                reading != null && !reading.powerW.isNaN() -> reading.powerW
-                else -> PlugManager.recorder(activeDid).lastSample()?.rawPowerW ?: Float.NaN
-            }
+            power = reading?.displayPowerW()
+                ?: PlugManager.recorder(activeDid).lastSample()?.rawPowerW
+                ?: Float.NaN
             charging = true
         } else {
             val scale = DisplayScale.of(settings)

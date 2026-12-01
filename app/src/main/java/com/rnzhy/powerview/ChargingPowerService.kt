@@ -101,6 +101,11 @@ class ChargingPowerService : Service() {
         super.onCreate()
         Prefs.init(this)
         PowerRecorder.init(this)
+        // MiAccount 必须初始化：插座云端兜底读值要拿 token，而 tokens() 在
+        // 未 init 时会直接抛异常。旧版服务进程（开机自启 / 心跳拉起，从未
+        // 打开过界面）因此**云端通道整体不可用**，只有局域网能用；不在家的
+        // 场景下就表现为"插座没数据"。
+        MiAccount.init(this)
         PlugManager.init(this)
         ensureChannel()
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -435,12 +440,17 @@ class ChargingPowerService : Service() {
     /**
      * 通知栏正文：`设备 + 状态 + 功率`，跟随当前选择的数据源。
      *
-     * 例：`本机电池 有线充电 33 W`、`热水器 已通电 2003 W`。
-     * 之前这里固定显示本机电池的充电类型 + 已记录时长；用户要求
-     * 去掉时长（没有意义），并按当前设备切换。
+     * 例：`本机电池 有线充电 33W`、`热水器 已通电 2003W`。
      *
-     * 功率取值：< 10 W 保留一位小数（放电时常见 0.x W，取整会变成 0 W），
-     * 否则取整——和用户给的示例（33 W / 2003 W）一致。
+     * 功率取值有**三级回退**（v2.3.6）：
+     * 1. 实时快照 `PlugManager.live`（LAN / 云端刚读到的值）；
+     * 2. 该设备记录里最后一条 `lastSample()`；
+     * 3. 都没有才写 `--W`。
+     *
+     * 旧版只用了第 1 级，而首页大数字和悬浮窗早就有第 2 级兜底，于是
+     * 「插座离线 / 冷启动首帧还没采到 / spec 拉取失败」时只有通知栏变成
+     * `--W`，其它界面照常有数——用户看到的就是"选插座没功率，只有本机电池有"。
+     * 通知栏是唯一没有其它界面可参照的地方，兜底必须和它们对齐。
      */
     private fun formatPower(info: PowerInfo?): String {
         val did = Prefs.settings.value.miActiveDid
@@ -452,40 +462,32 @@ class ChargingPowerService : Service() {
         if (device != null) {
             val live = PlugManager.live.value[device.did]
             val name = device.name.ifEmpty { device.model }.ifEmpty { "插座" }
-            val state = when (live?.switchOn) {
+            val livePower = live?.reading?.displayPowerW()
+            // 只在实时快照不够用时才碰盘：lastSample() 虽只读 32 字节，但它和
+            // 采样线程抢同一把存储锁，通知每 2 秒刷新一次，能省就省。
+            val last = if (livePower == null || live.switchOn == null) {
+                PlugManager.recorder(device.did).lastSample()
+            } else {
+                null
+            }
+            // 开关状态优先用实时快照；读不到时用落盘记录里的 charging 位
+            // （插座记录里 charging 就是"开关接通"），避免正文只剩设备名
+            val switchOn = live?.switchOn ?: last?.charging
+            val state = when (switchOn) {
                 true -> "已通电"
                 false -> "已断电"
                 null -> ""
             }
-            val power = live?.reading?.powerW?.takeUnless { it.isNaN() }
-            return joinLine(name, state, power)
+            val power = livePower ?: last?.rawPowerW?.takeUnless { it.isNaN() }
+            return formatPowerLine(name, state, power)
         }
         // 本机电池（也覆盖"选中的插座已从清单消失"的回退情况）
         val state = info?.label.orEmpty()
+        // 兜底用记录里最后一条，但记录存的是**原始**功率，要乘上当前的双电芯 /
+        // mA 换算系数才和 PowerInfo.powerW 同口径
         val power = info?.powerW?.toFloat()
-        return joinLine("本机电池", state, power)
-    }
-
-    /**
-     * 拼成 `设备 状态 数字W` 一行，格式（用户指定）：
-     * `本机电池 放电 3W`、`热水器 已通电 2003W`。
-     *
-     * - 设备名 / 状态 / 功率之间各一个**普通空格**；
-     * - 数字和单位 `W` 之间**不留空格**。
-     *
-     * 之前试过 U+2002（半角宽空格）想让数字左侧的间隙更大，但通知栏字体
-     * 不一定有这个字形：缺字形时它退化成零宽，结果「放电」和数字直接粘在
-     * 一起，比普通空格更糟（用户实测反馈）。所以只用最普通的 U+0020。
-     */
-    private fun joinLine(device: String, state: String, powerW: Float?): String {
-        val powerText = when {
-            powerW == null || powerW.isNaN() -> "--W"
-            powerW < 10f -> String.format(Locale.US, "%.1f", powerW) + "W"
-            else -> String.format(Locale.US, "%.0f", powerW) + "W"
-        }
-        return listOf(device, state, powerText)
-            .filter { it.isNotEmpty() }
-            .joinToString(" ")
+            ?: PowerRecorder.latest.value?.powerW(DisplayScale.of(Prefs.settings.value))
+        return formatPowerLine("本机电池", state, power)
     }
 
     // ---------------------------------------------------------------- 保活
