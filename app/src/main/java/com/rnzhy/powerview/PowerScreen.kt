@@ -250,6 +250,20 @@ fun PowerScreen(
     val activePlug = plugDevices.firstOrNull { it.did == settings.miActiveDid }
     val plugLive = activePlug?.let { plugLiveMap[it.did] }
 
+    /**
+     * 当前数据源**是否正在记录**。
+     *
+     * 三条路都算"停止"：服务整个没在跑（通知栏「停止」/被系统杀掉）、
+     * 本机电池的记录开关关掉、当前插座的记录胶囊关掉。
+     * 状态栏文案和"点击功率进伪息屏"都跟着它走：不记录的设备没有实时数据，
+     * 再让人点进纯黑页看一个不动的数字没有意义。
+     */
+    val activeRecording = running && if (activePlug == null) {
+        settings.recordBattery
+    } else {
+        activePlug.did !in settings.disabledPlugs
+    }
+
     // 插座通断电：指令下发期间设备在 switchBusy 里，按钮据此显示转圈
     val switchBusy by PlugManager.switchBusy.collectAsState()
     val plugSwitching = activePlug != null && activePlug.did in switchBusy
@@ -534,12 +548,13 @@ fun PowerScreen(
                         )
                         .padding(horizontal = 16.dp),
                 ) {
-                    StatusBar(running = running)
+                    StatusBar(recording = activeRecording)
 
                     if (activePlug == null) {
                         PowerHeadline(
                             info = liveInfo,
                             onClick = onEnterAod,
+                            aodEnabled = activeRecording,
                         )
                     } else {
                         PlugHeadline(
@@ -547,6 +562,7 @@ fun PowerScreen(
                             live = plugLive,
                             fallbackSample = chartData.samples.lastOrNull(),
                             onClick = onEnterAod,
+                            aodEnabled = activeRecording,
                         )
                     }
 
@@ -957,9 +973,10 @@ private fun ChartFullscreen(
 }
 
 @Composable
-private fun StatusBar(running: Boolean) {
-    val dotColor = if (running) CodeColors.Charging else CodeColors.TextDim
-    val text = if (running) "采样中 · 点击功率息屏展示" else "已停止"
+private fun StatusBar(recording: Boolean) {
+    // 记录中=青绿点，停止=红点：和设备面板里的记录胶囊同一套语义
+    val dotColor = if (recording) CodeColors.Charging else CodeColors.Discharging
+    val text = if (recording) "采样中 · 点击功率息屏展示" else "设备已停止记录"
     // 视觉重心居中：前导状态点占了一截宽度，整行直接居中会让文字本体偏左；
     // 在行尾补一个等宽的透明圆点，把文字本体"顶"回视觉中心
     val line = buildAnnotatedString {
@@ -980,6 +997,8 @@ private fun StatusBar(running: Boolean) {
 private fun PowerHeadline(
     info: PowerInfo?,
     onClick: () -> Unit,
+    /** 记录已停止时不响应点击：伪息屏里只有一条不动的旧数字，进去没有意义。 */
+    aodEnabled: Boolean = true,
 ) {
     val display = info?.let { String.format(Locale.US, "%.2f", it.powerW) } ?: "--.--"
     val label = info?.label.orEmpty()
@@ -992,6 +1011,7 @@ private fun PowerHeadline(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(
+                enabled = aodEnabled,
                 indication = null,
                 interactionSource = remember { MutableInteractionSource() },
                 onClick = onClick,
@@ -1259,6 +1279,8 @@ private fun PlugHeadline(
     live: PlugLive?,
     fallbackSample: PowerSample?,
     onClick: () -> Unit,
+    /** 该插座已停止记录时不响应点击（同 [PowerHeadline]）。 */
+    aodEnabled: Boolean = true,
 ) {
     // 采样还没回来时用最近一条落盘记录兜底显示
     val powerText = live?.reading?.displayPowerW()?.let {
@@ -1283,6 +1305,7 @@ private fun PlugHeadline(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(
+                enabled = aodEnabled,
                 indication = null,
                 interactionSource = remember { MutableInteractionSource() },
                 onClick = onClick,
