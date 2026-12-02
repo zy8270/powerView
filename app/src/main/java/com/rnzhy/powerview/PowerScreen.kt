@@ -251,18 +251,14 @@ fun PowerScreen(
     val plugLive = activePlug?.let { plugLiveMap[it.did] }
 
     /**
-     * 当前数据源**是否正在记录**。
+     * 当前数据源**是否还在采集**。
      *
-     * 三条路都算"停止"：服务整个没在跑（通知栏「停止」/被系统杀掉）、
-     * 本机电池的记录开关关掉、当前插座的记录胶囊关掉。
-     * 状态栏文案和"点击功率进伪息屏"都跟着它走：不记录的设备没有实时数据，
-     * 再让人点进纯黑页看一个不动的数字没有意义。
+     * - 服务整个没在跑（通知栏「停止」/被系统杀掉）→ 两条路都算停止；
+     * - **本机电池**关掉记录开关只停落盘，实时功率照常读、照常刷新，
+     *   所以它仍算"在采集"，状态栏和点进伪息屏都保持可用；
+     * - **插座**关掉记录胶囊就真的不再发任何请求，也没有实时读数了，算停止。
      */
-    val activeRecording = running && if (activePlug == null) {
-        settings.recordBattery
-    } else {
-        activePlug.did !in settings.disabledPlugs
-    }
+    val activeRecording = running && (activePlug == null || activePlug.did !in settings.disabledPlugs)
 
     // 插座通断电：指令下发期间设备在 switchBusy 里，按钮据此显示转圈
     val switchBusy by PlugManager.switchBusy.collectAsState()
