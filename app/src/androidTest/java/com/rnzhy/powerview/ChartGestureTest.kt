@@ -7,6 +7,9 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.platform.testTag
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -68,10 +71,10 @@ class ChartGestureTest {
         }
         rule.onNodeWithTag("chart").performTouchInput {
             pinch(
-                start0 = center - Offset(60f, 0f),
-                end0 = center - Offset(220f, 0f),
-                start1 = center + Offset(60f, 0f),
-                end1 = center + Offset(220f, 0f),
+                start0 = center - Offset(width * 0.09f, 0f),
+                end0 = center - Offset(width * 0.32f, 0f),
+                start1 = center + Offset(width * 0.09f, 0f),
+                end1 = center + Offset(width * 0.32f, 0f),
             )
         }
         rule.waitForIdle()
@@ -104,10 +107,10 @@ class ChartGestureTest {
         }
         rule.onNodeWithTag("chart").performTouchInput {
             pinch(
-                start0 = center - Offset(220f, 0f),
-                end0 = center - Offset(60f, 0f),
-                start1 = center + Offset(220f, 0f),
-                end1 = center + Offset(60f, 0f),
+                start0 = center - Offset(width * 0.32f, 0f),
+                end0 = center - Offset(width * 0.09f, 0f),
+                start1 = center + Offset(width * 0.32f, 0f),
+                end1 = center + Offset(width * 0.09f, 0f),
             )
         }
         rule.waitForIdle()
@@ -134,7 +137,7 @@ class ChartGestureTest {
         }
         rule.onNodeWithTag("chart").performTouchInput {
             // 向右拖 = 看更早的数据，偏移量应为正
-            swipeRight(startX = centerX - 200f, endX = centerX + 200f)
+            swipeRight(startX = width * 0.2f, endX = width * 0.8f)
         }
         rule.waitForIdle()
         assertTrue("向右拖动应产生正向平移，实际 $panSum", panSum > 0)
@@ -159,14 +162,14 @@ class ChartGestureTest {
             }
         }
         rule.onNodeWithTag("chart").performTouchInput {
-            swipeRight(startX = centerX - 200f, endX = centerX + 200f)
+            swipeRight(startX = width * 0.2f, endX = width * 0.8f)
         }
         rule.onNodeWithTag("chart").performTouchInput {
             pinch(
-                start0 = center - Offset(60f, 0f),
-                end0 = center - Offset(220f, 0f),
-                start1 = center + Offset(60f, 0f),
-                end1 = center + Offset(220f, 0f),
+                start0 = center - Offset(width * 0.09f, 0f),
+                end0 = center - Offset(width * 0.32f, 0f),
+                start1 = center + Offset(width * 0.09f, 0f),
+                end1 = center + Offset(width * 0.32f, 0f),
             )
         }
         rule.waitForIdle()
@@ -196,9 +199,51 @@ class ChartGestureTest {
             }
         }
         rule.onNodeWithTag("chart").performTouchInput {
-            swipeRight(startX = centerX - 200f, endX = centerX + 200f)
+            swipeRight(startX = width * 0.2f, endX = width * 0.8f)
         }
         rule.waitForIdle()
         assertTrue("空窗口也必须能平移，实际 $panSum", panSum > 0)
+    }
+
+    @Test
+    fun emptyHourShowsBothClockLabels() {
+        val start = java.util.Calendar.getInstance().apply {
+            set(2026, 0, 10, 8, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        rule.setContent {
+            PowerViewTheme {
+                PowerChart(
+                    samples = emptyList(), windowMs = 3_600_000L, panOffsetMs = 0,
+                    scale = DisplayScale.Identity, metrics = emptySet(),
+                    timeline = ChartTimeline(start, start + 3_600_000L),
+                )
+            }
+        }
+        rule.onNodeWithText("08:00:00").assertIsDisplayed()
+        rule.onNodeWithText("09:00:00").assertIsDisplayed()
+    }
+
+    @Test
+    fun lockedTapInGapClearsPreviousValue() {
+        val samples = (0..60).filter { it < 20 || it > 40 }.map {
+            PowerSample(it * 1000L, 4400, 900_000, 4.5f)
+        }
+        var selected: PowerSample? = null
+        rule.setContent {
+            PowerViewTheme {
+                PowerChart(
+                    samples = samples, windowMs = 60_000L, panOffsetMs = 1_000L,
+                    scale = DisplayScale.Identity, metrics = emptySet(), locked = true,
+                    timeline = ChartTimeline(0, 60_000L),
+                    modifier = Modifier.fillMaxWidth().testTag("chart"),
+                    onInspect = { selected = it },
+                )
+            }
+        }
+        rule.onNodeWithTag("chart").performTouchInput { click(Offset(width * 0.82f, centerY)) }
+        rule.runOnIdle { assertTrue("有数据的部分可读", selected != null) }
+        rule.onNodeWithTag("chart").performTouchInput { click(center) }
+        rule.runOnIdle { assertTrue("空档应清掉气泡", selected == null) }
     }
 }

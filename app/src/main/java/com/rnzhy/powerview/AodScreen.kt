@@ -4,7 +4,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -68,7 +67,7 @@ fun AodScreen(
     /** 插座数据源下不显示手机电量（那是本机电池的信息）。 */
     hideBattery: Boolean = false,
 ) {
-    val powerValue = powerOverride ?: info?.powerW
+    val powerValue = if (hideBattery) powerOverride else info?.powerW
     val display = powerValue?.let { String.format(Locale.US, "%.2f", it) } ?: "--.--"
     val charging = chargingOverride ?: (info?.isCharging == true)
 
@@ -88,8 +87,9 @@ fun AodScreen(
     LaunchedEffect(Unit) {
         val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
         while (true) {
-            timeText = fmt.format(Date())
-            delay(1_000L)
+            val now = System.currentTimeMillis()
+            timeText = fmt.format(Date(now))
+            delay(60_000L - now % 60_000L)
         }
     }
 
@@ -103,6 +103,7 @@ fun AodScreen(
                 onClick = onExit,
             ),
     ) {
+        val numberSize = powerTextSize(display, maxWidth - 85.dp, 72)
         Column(
             modifier = Modifier
                 .align(Alignment.Center)
@@ -115,7 +116,9 @@ fun AodScreen(
                 Text(
                     text = display,
                     color = Color(0xFFEDEDED),
-                    fontSize = 72.sp,
+                    fontSize = numberSize,
+                    modifier = Modifier.weight(1f, fill = false),
+                    style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum", letterSpacing = 0.sp),
                     fontWeight = FontWeight.Light,
                     maxLines = 1,
                 )
@@ -126,11 +129,7 @@ fun AodScreen(
                 ) {
                     Text(
                         text = if (charging) "+" else "-",
-                        color = if (charging) {
-                            CodeColors.PowerLine
-                        } else {
-                            CodeColors.PowerLineDischargeBright
-                        },
+                        color = motionColor(if (charging) CodeColors.PowerLine else CodeColors.PowerLineDischargeBright),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,

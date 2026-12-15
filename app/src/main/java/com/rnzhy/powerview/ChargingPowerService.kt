@@ -24,9 +24,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 /**
  * 采样前台服务。
@@ -73,15 +75,7 @@ class ChargingPowerService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var loopJob: Job? = null
-    private var overlay: PowerOverlay? = null
-    /**
-     * 悬浮窗创建互斥锁。
-     *
-     * 采样线程 + 三个设置观察协程都会调 [ensureOverlayAttached]，而 attach()
-     * 是异步的；不互斥的话它们同时看到"还没挂上"就会各建一个 View，
-     * 叠出多个悬浮窗（且只有最后一个在刷新数字）。
-     */
-    private val attaching = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val overlay by lazy { PowerOverlay(this) }
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastNotify = 0L
     private var lastNotificationText = ""
@@ -130,7 +124,7 @@ class ChargingPowerService : Service() {
             }
             // 通知栏里的悬浮窗开关：只改设置，挂/摘由 observeOverlaySetting 的
             // 协程统一处理（它已经在监听 overlayEnabled），这里不重复 addView，
-            // 否则和采样线程的 ensureOverlayAttached 撞在一起会叠出多个悬浮窗。
+            // 避免在采样线程和主线程各创建一个窗口。
             val enable = !Prefs.settings.value.overlayEnabled
             // 开启前先确认系统授权，否则开了也不会出现悬浮窗（用户只会觉得开关坏了）
             if (enable && !canDrawOverlays()) {
@@ -192,7 +186,7 @@ class ChargingPowerService : Service() {
         runCatching { unregisterReceiver(batteryReceiver) }
         loopJob?.cancel()
         PlugManager.stopSampler()
-        detachOverlay()
+        overlay.detach()
         releaseWakeLock()
         PowerRecorder.flush()
         // 只在"意外死亡"时安排重启；用户主动停止（userStopped）不再拉起
@@ -227,112 +221,30 @@ class ChargingPowerService : Service() {
             lastNotify = now
             updateNotification(info)
         }
-        ensureOverlayAttached()
-        // 刷新时优先用服务字段，但字段可能因为并发/异常路径丢了引用（比如
-        // 新实例挂上时把旧的摘了）。退回到全进程唯一实例，避免"悬浮窗在屏上
-        // 但数字再也不刷新"。
-        (overlay ?: PowerOverlay.current())?.refresh()
         return info
     }
 
-    /** 用户可能在 App 内跳去设置授权后才回到前台，这里顺带补挂一次。 */
-    private fun ensureOverlayAttached() {
-        if (!Prefs.settings.value.overlayEnabled) return
-        // 伪息屏期间不允许悬浮窗出现，否则纯黑界面会被打上一块灰底
-        if (PowerState.aodActive.value) {
-            detachOverlay()
-            return
-        }
-        // App 在前台时不显示：页面里已经有同样的大数字，再飘一块灰底纯属挡视线。
-        // 只有退到后台 / 别的 App 上才需要它。
-        if (PowerState.appForeground.value) {
-            detachOverlay()
-            return
-        }
-        // 已经挂好且确实在屏上就什么都不做。
-        val current = overlay
-        if (current != null && current.isAttached) return
-        // **同一时刻只允许一个线程走创建流程**。采样线程和三个设置观察协程
-        // 都会调到这里；attach() 是异步的（post 到主线程），不加锁的话它们
-        // 都能看到"还没挂上"，于是各建一个对象、各 addView 一次，
-        // 服务字段只留下最后一个，其余的成了数字永不刷新的孤儿悬浮窗。
-        if (!attaching.compareAndSet(false, true)) return
-        // attach() 若走异步路径，锁由 onAttachResult 释放；其余路径在这里释放。
-        var lockHandedOff = false
-        try {
-            // 系统层面没授权时直接跳过，避免每次采样都白跑一次 addView
-            if (!canDrawOverlays()) return
-            // 双保险：即使服务字段丢了引用，只要全进程已有一个实例在屏上就不再新建。
-            // 同时把引用接回来，否则这个实例永远没人调 refresh()——正是用户看到的
-            // "悬浮窗还在、数字却不再刷新"。
-            val live = PowerOverlay.current()
-            if (live != null) {
-                overlay = live
-                return
-            }
-            // 单实例：任何时候只允许存在一个悬浮窗。旧对象先摘掉，再挂新的，
-            // 否则并发/异常路径下会残留孤儿 View（用户遇到过 4 个悬浮窗叠在一起）。
-            current?.detach()
-            val candidate = PowerOverlay(this)
-            overlay = candidate
-            candidate.onAttachResult = { ok ->
-                if (!ok) {
-                    // 挂失败就清掉引用，下一次采样重试；不要留一个"以为挂了"的僵尸对象
-                    if (overlay === candidate) overlay = null
-                }
-                attaching.set(false)
-            }
-            // 非主线程调用 attach() 一定返回 false 并 post，锁交给回调释放
-            lockHandedOff = !candidate.attach()
-        } finally {
-            if (!lockHandedOff) attaching.set(false)
-        }
+    private fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(this)
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        overlay.onConfigurationChanged()
     }
 
-    private fun detachOverlay() {
-        val o = overlay
-        overlay = null
-        // 摘掉时可能有一次 attach 还在主线程队列里；回调被清空就没人释放互斥锁，
-        // 之后再也挂不上悬浮窗。这里直接释放，并把回调换成只释放锁的空实现。
-        attaching.set(false)
-        o?.onAttachResult = { attaching.set(false) }
-        o?.detach()
-    }
-
-    private fun canDrawOverlays(): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
-
-    // ---------------------------------------------------------------- 悬浮窗
-
+    // 一个主线程收集器独占挂载与摘除。只在窗口可见时订阅读数，切到前台立即取消。
     private fun observeOverlaySetting() {
-        scope.launch {
-            Prefs.settings.collectLatest { settings ->
-                if (settings.overlayEnabled) {
-                    ensureOverlayAttached()
-                } else {
-                    detachOverlay()
-                }
-            }
-        }
-        // 伪息屏开关也决定悬浮窗去留
-        scope.launch {
-            PowerState.aodActive.collectLatest { active ->
-                if (active) {
-                    detachOverlay()
-                } else if (Prefs.settings.value.overlayEnabled) {
-                    ensureOverlayAttached()
-                }
-            }
-        }
-        // App 进前台摘掉、退到后台再挂回来
-        scope.launch {
-            PowerState.appForeground.collectLatest { foreground ->
-                if (foreground) {
-                    detachOverlay()
-                } else if (Prefs.settings.value.overlayEnabled &&
-                    !PowerState.aodActive.value
-                ) {
-                    ensureOverlayAttached()
+        scope.launch(Dispatchers.Main.immediate) {
+            combine(Prefs.settings, PowerState.appForeground, PowerState.aodActive, PowerRecorder.running) {
+                    settings, foreground, aod, running ->
+                running && settings.overlayEnabled && !foreground && !aod
+            }.distinctUntilChanged().collectLatest { visible ->
+                if (!visible) return@collectLatest
+                try {
+                    combine(Prefs.settings, PowerState.info, PlugManager.live, ::overlayReading)
+                        .flowOn(Dispatchers.IO)
+                        .collect { reading -> overlay.render(reading) }
+                } finally {
+                    overlay.detach()
                 }
             }
         }
@@ -371,6 +283,7 @@ class ChargingPowerService : Service() {
     }
 
     private fun ensureChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -517,7 +430,7 @@ class ChargingPowerService : Service() {
         loopJob?.cancel()
         loopJob = null
         PlugManager.stopSampler()
-        detachOverlay()
+        overlay.detach()
         releaseWakeLock()
         PowerKeepAlive.cancelAll(this)
         PowerRecorder.flush()

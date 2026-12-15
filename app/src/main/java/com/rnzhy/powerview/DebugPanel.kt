@@ -5,13 +5,15 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -19,11 +21,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -68,10 +72,8 @@ fun DebugPanel(
     plugDevice: MiDevice? = null,
     plugLive: PlugLive? = null,
 ) {
-    val lines = remember(info, settings, recordedMinutes, sampleCount, plugDevice, plugLive) {
-        buildDebugLines(info, settings, recordedMinutes, sampleCount, plugDevice, plugLive)
-    }
-
+    // 折叠时保留最后的行数，不在每次新采样时重新格式化隐藏的日志。
+    var lastCount by remember { androidx.compose.runtime.mutableIntStateOf(0) }
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
@@ -80,7 +82,7 @@ fun DebugPanel(
         EditorTitleBar(
             alive = info != null,
             expanded = expanded,
-            lineCount = lines.size,
+            lineCount = lastCount,
             onToggle = onToggleExpanded,
         )
 
@@ -89,9 +91,15 @@ fun DebugPanel(
             enter = expandVertically(),
             exit = shrinkVertically(),
         ) {
+            val lines = remember(info, settings, recordedMinutes, sampleCount, plugDevice, plugLive) {
+                buildDebugLines(info, settings, recordedMinutes, sampleCount, plugDevice, plugLive)
+            }
+            androidx.compose.runtime.SideEffect { lastCount = lines.size }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.30f)
+                    .verticalScroll(rememberScrollState())
                     .padding(vertical = 8.dp),
             ) {
                 lines.forEachIndexed { index, line ->
@@ -114,8 +122,6 @@ private fun EditorTitleBar(
             .fillMaxWidth()
             .background(CodeColors.PanelAlt)
             .clickable(
-                indication = null,
-                interactionSource = remember { MutableInteractionSource() },
                 onClick = onToggle,
             )
             .padding(horizontal = 12.dp, vertical = 9.dp),
@@ -137,14 +143,14 @@ private fun EditorTitleBar(
         Spacer(Modifier.weight(1f))
         Text(
             text = if (alive) "● live" else "○ idle",
-            color = if (alive) CodeColors.Charging else CodeColors.TextDim,
+            color = motionColor(if (alive) CodeColors.Charging else CodeColors.TextDim),
             fontSize = 10.sp,
             fontFamily = FontFamily.Monospace,
             maxLines = 1,
         )
         Spacer(Modifier.width(8.dp))
         Text(
-            text = "$lineCount 行",
+            text = if (lineCount == 0) "已折叠" else "$lineCount 行",
             color = CodeColors.LineNumber,
             fontSize = 10.sp,
             fontFamily = FontFamily.Monospace,
@@ -156,7 +162,7 @@ private fun EditorTitleBar(
             text = "▾",
             color = CodeColors.TextDim,
             fontSize = 11.sp,
-            modifier = Modifier.rotate(if (expanded) 0f else -90f),
+            modifier = Modifier.turnTo(if (expanded) 0f else -90f),
         )
     }
 }

@@ -15,9 +15,13 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -107,6 +111,8 @@ fun MiAccountScreen(onClose: () -> Unit) {
         Modifier
             .fillMaxSize()
             .background(CodeColors.Background)
+            // 空白区域也拦截命中，防止下层设置按钮或设备菜单接到触摸。
+            .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
             .statusBarsPadding(),
     ) {
         // ---------------- 顶栏 ----------------
@@ -124,8 +130,6 @@ fun MiAccountScreen(onClose: () -> Unit) {
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
                     .clickable(
-                        indication = null,
-                        interactionSource = remember { MutableInteractionSource() },
                         onClick = onClose,
                     )
                     .padding(horizontal = 10.dp, vertical = 5.dp),
@@ -147,6 +151,7 @@ fun MiAccountScreen(onClose: () -> Unit) {
                 Column(
                     Modifier
                         .fillMaxSize()
+                        .enterPanel()
                         .padding(horizontal = 24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
@@ -204,7 +209,7 @@ fun MiAccountScreen(onClose: () -> Unit) {
                     }
                 }
 
-                Column(Modifier.fillMaxSize()) {
+                Column(Modifier.fillMaxSize().enterPanel()) {
                     // ---------------- 浏览器兜底行 ----------------
                     // 内置 WebView 在个别机型/页面上渲染不出来，给一条
                     // 「复制链接 → 系统浏览器登录 → 粘贴跳转地址」的完整退路
@@ -228,8 +233,6 @@ fun MiAccountScreen(onClose: () -> Unit) {
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
                                 .clickable(
-                                    indication = null,
-                                    interactionSource = remember { MutableInteractionSource() },
                                     onClick = {
                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE)
                                             as ClipboardManager
@@ -251,8 +254,6 @@ fun MiAccountScreen(onClose: () -> Unit) {
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
                                 .clickable(
-                                    indication = null,
-                                    interactionSource = remember { MutableInteractionSource() },
                                     onClick = {
                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE)
                                             as ClipboardManager
@@ -294,6 +295,7 @@ fun MiAccountScreen(onClose: () -> Unit) {
                 Column(
                     Modifier
                         .fillMaxSize()
+                        .enterPanel()
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 14.dp),
                 ) {
@@ -313,8 +315,6 @@ fun MiAccountScreen(onClose: () -> Unit) {
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
                                 .clickable(
-                                    indication = null,
-                                    interactionSource = remember { MutableInteractionSource() },
                                     onClick = { showLogoutConfirm = true },
                                 )
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -336,7 +336,7 @@ fun MiAccountScreen(onClose: () -> Unit) {
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Medium,
                                     )
-                                    if (refreshMessage.isNotEmpty()) {
+                                    AnimatedVisibility(visible = refreshMessage.isNotEmpty()) {
                                         Spacer(Modifier.height(2.dp))
                                         Text(
                                             text = refreshMessage,
@@ -481,7 +481,7 @@ private fun PlugDeviceRow(
                         Modifier
                             .size(8.dp)
                             .clip(CircleShape)
-                            .background(dotColor),
+                            .background(motionColor(dotColor)),
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
@@ -490,9 +490,10 @@ private fun PlugDeviceRow(
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (isActive) {
-                        Spacer(Modifier.width(6.dp))
+                    AnimatedVisibility(visible = isActive) {
                         Text(
                             text = "当前曲线",
                             color = CodeColors.Accent,
@@ -512,7 +513,8 @@ private fun PlugDeviceRow(
                         "${it.transport}${it.error?.let { e -> " · $e" } ?: ""}"
                     } else {
                         // 统一只显示功率（插座只有输出语义，电压/电流不展示）
-                        String.format(java.util.Locale.US, "%.1f", r.powerW) + "W · " + it.transport +
+                        val power = r.displayPowerW()?.let { w -> String.format(java.util.Locale.US, "%.1f", w) } ?: "--"
+                        "$power W · " + it.transport +
                             (it.rttMs.takeIf { ms -> ms > 0 }?.let { ms -> " ${ms}ms" } ?: "")
                     }
                 } ?: device.model
@@ -527,7 +529,7 @@ private fun PlugDeviceRow(
             Spacer(Modifier.width(8.dp))
             Text(
                 text = if (isActive) "已选中" else "选为曲线",
-                color = if (isActive) CodeColors.TextDim else CodeColors.Accent,
+                color = motionColor(if (isActive) CodeColors.TextDim else CodeColors.Accent),
                 fontSize = 11.sp,
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
@@ -536,23 +538,24 @@ private fun PlugDeviceRow(
             )
             Spacer(Modifier.width(4.dp))
             // 下发期间显示转圈，等回读到真实状态才切换开关位置
-            if (switching) {
-                Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(19.dp),
-                        strokeWidth = 2.dp,
-                        color = CodeColors.Accent,
-                    )
+            Crossfade(
+                targetState = switching, animationSpec = tween(CONTROL_MS),
+                modifier = Modifier.size(52.dp, 48.dp), label = "switchFeedback",
+            ) { pending ->
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    if (pending) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(19.dp), strokeWidth = 2.dp, color = CodeColors.Accent,
+                        )
+                    } else {
+                        Switch(
+                            checked = live?.switchOn == true,
+                            enabled = !switching,
+                            onCheckedChange = onSwitch,
+                            colors = switchColorsMi(),
+                        )
+                    }
                 }
-            } else {
-                Switch(
-                    checked = live?.switchOn == true,
-                    // 开关命令不依赖实时读数（读不到状态也能下发指令），始终可点；
-                    // 勾选态只反映最近一次已知的设备状态
-                    enabled = true,
-                    onCheckedChange = onSwitch,
-                    colors = switchColorsMi(),
-                )
             }
         }
     }

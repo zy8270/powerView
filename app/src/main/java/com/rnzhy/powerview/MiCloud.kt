@@ -2,6 +2,7 @@ package com.rnzhy.powerview
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Base64
 import androidx.core.content.edit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,7 +15,6 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
-import java.util.Base64
 import java.util.UUID
 
 /** 小米云 OAuth 令牌。expiresTs 按 expires_in 的 70% 折算，提前刷新避免踩点失败。 */
@@ -88,7 +88,7 @@ object MiAccount {
     fun tokens(): MiTokens? {
         val b64 = p().getString(KEY_TOKENS, null) ?: return null
         return runCatching {
-            val json = String(Base64.getDecoder().decode(b64), Charsets.UTF_8)
+            val json = String(Base64.decode(b64, Base64.NO_WRAP), Charsets.UTF_8)
             val obj = JSONObject(json)
             MiTokens(
                 access = obj.getString("access"),
@@ -104,7 +104,7 @@ object MiAccount {
             .put("refresh", tokens.refresh)
             .put("expiresTs", tokens.expiresTs)
         p().edit {
-            putString(KEY_TOKENS, Base64.getEncoder().encodeToString(json.toString().toByteArray()))
+            putString(KEY_TOKENS, Base64.encodeToString(json.toString().toByteArray(), Base64.NO_WRAP))
         }
         _version.value = _version.value + 1
     }
