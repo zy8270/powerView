@@ -31,3 +31,8 @@ app/release/
 
 # 任何 APK 都不入库，产物放 GitHub Releases
 /*.apk
+
+# 签名密钥与密码，仅本地保存
+keystore.properties
+*.jks
+*.keystore
