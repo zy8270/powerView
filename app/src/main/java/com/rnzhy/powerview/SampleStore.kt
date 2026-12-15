@@ -15,21 +15,9 @@ import java.util.Locale
  * 布局与旧版单文件完全一致（时间戳 / 电压 mV / 电流 µA / 功率 W / 温度 / 电量 / 状态）。
  * 这样旧数据可以直接迁移过来，也便于"按天导出"。
  *
- * 读取策略：**按需加载整天**并缓存最近几天的环形缓冲。曲线窗口最长 24 小时，
- * 因此任意查询最多跨越两天，缓存 3 天足够，内存占用可控（约 2MB/天/设备）。
- * 跨度/条数这类元信息直接由文件首尾记录推出，不需要整天加载。
- *
- * **性能约束（v2.3.5 修）**：曲线每秒刷新一次，每次都会调
- * [queryRange] / [energyBetween] / [dataRanges]。所以这里的每个查询都必须是
- * "微秒级 + 不随历史天数线性增长"：
- * - 整天加载改成"整块读进内存 + ByteBuffer 解析"。早先用 RandomAccessFile
- *   逐字段读，每条 7 次系统调用，2 万条就要 400ms，30 天历史下一次
- *   [dataRanges] 要 18 秒；
- * - [dataRanges] 的结果按天缓存（见 [segmentsFor]），只有当天写入时才重算那一天。
- *   早先它每秒把所有天的全部记录重新扫一遍，30 天历史 = 每秒 18 秒的活，
- *   IO 线程被堆满、采样线程抢不到锁，表现就是"App 卡死 / 曲线不记录 / 闪退"；
- * - [queryRange] 用二分定位窗口首尾，再单趟分桶，不再先把整个窗口的样本
- *   复制成一个几十万条的大 List（24 小时窗口下那是 7MB 级别的临时垃圾）。
+ * 按需载入整天的文件，缓存最近 3 天，每天的数组从小容量开始增长。
+ * 通过有序的日期和各天时间戳两次二分，仅读取和窗口相交的记录。
+ * 曲线与能量统计共用断档规则。实时刷新无需计算完整历史的 [dataRanges]。
  */
 class DailySampleStore(
     private val dir: File,
@@ -39,49 +27,41 @@ class DailySampleStore(
 
     companion object {
         const val RECORD_BYTES = 32
-        private const val CAPACITY_PER_DAY = 90_000     // 1s 采样一天 86400 条 + 余量
+        private const val CAPACITY_PER_DAY = 190_000  // 0.5s 采样，覆盖夏令时切换的 25 小时
         private const val MAX_CACHED_DAYS = 3
-        private val DAY_KEY_FMT = ThreadLocal.withInitial {
-            SimpleDateFormat("yyyyMMdd", Locale.US)
-        }
         private val DAY_FILE_REGEX = Regex("""^(.+)_(\d{8})\.rec$""")
     }
 
     /** 一天的数据在内存里的环形缓冲。 */
-    private class DayRing(val dayKey: String) {
-        val ts = LongArray(CAPACITY_PER_DAY)
-        val mv = IntArray(CAPACITY_PER_DAY)
-        val ua = IntArray(CAPACITY_PER_DAY)
-        val w = FloatArray(CAPACITY_PER_DAY)
-        val temp = FloatArray(CAPACITY_PER_DAY)
-        val lvl = IntArray(CAPACITY_PER_DAY)
-        val chg = BooleanArray(CAPACITY_PER_DAY)
+    private class DayRing(val dayKey: String, initialSize: Int = 1024) {
+        // 新设备不预分配全天数组。按需增长，避免 0.5 秒档在半天后丢掉上午的记录。
+        private var capacity = initialSize.coerceIn(1024, CAPACITY_PER_DAY)
+        var ts = LongArray(capacity)
+        var mv = IntArray(capacity)
+        var ua = IntArray(capacity)
+        var w = FloatArray(capacity)
+        var temp = FloatArray(capacity)
+        var lvl = IntArray(capacity)
+        var chg = BooleanArray(capacity)
         var count = 0
-        var head = 0
-
-        /**
-         * 环形缓冲溢出次数。
-         *
-         * 一天最多 90 000 条，0.5 秒采样时一天会有 172 800 条，写满后最旧的样本
-         * 会被覆盖。区间缓存是"接着往后扫"的，覆盖掉前缀之后它就不再准确，
-         * 所以靠这个计数让它重建（见 [segmentsFor]）。
-         */
+        private var head = 0
         var drops = 0
 
+        private fun grow() {
+            // 只有达到上限才开始覆盖，此前数组一直按时间顺序排列。
+            capacity = minOf(capacity * 2, CAPACITY_PER_DAY)
+            ts = ts.copyOf(capacity)
+            mv = mv.copyOf(capacity)
+            ua = ua.copyOf(capacity)
+            w = w.copyOf(capacity)
+            temp = temp.copyOf(capacity)
+            lvl = lvl.copyOf(capacity)
+            chg = chg.copyOf(capacity)
+            head = count
+        }
+
         fun add(timestamp: Long, mvV: Int, uaV: Int, wV: Float, tempV: Float, lvlV: Int, chgV: Boolean) {
-            if (count == CAPACITY_PER_DAY) {
-                // 一天写满（0.5 秒采样会超），覆盖最旧一条
-                ts[head] = timestamp
-                mv[head] = mvV
-                ua[head] = uaV
-                w[head] = wV
-                temp[head] = tempV
-                lvl[head] = lvlV
-                chg[head] = chgV
-                head = (head + 1) % CAPACITY_PER_DAY
-                drops++
-                return
-            }
+            if (count == capacity && capacity < CAPACITY_PER_DAY) grow()
             ts[head] = timestamp
             mv[head] = mvV
             ua[head] = uaV
@@ -89,16 +69,30 @@ class DailySampleStore(
             temp[head] = tempV
             lvl[head] = lvlV
             chg[head] = chgV
-            head = (head + 1) % CAPACITY_PER_DAY
-            count++
+            if (++head == capacity) head = 0
+            if (count < capacity) count++ else drops++
         }
 
-        fun physical(index: Int): Int {
-            val start = (head - count + CAPACITY_PER_DAY) % CAPACITY_PER_DAY
-            return (start + index) % CAPACITY_PER_DAY
-        }
+        fun physical(index: Int): Int =
+            if (count < capacity || head == 0) index else (head + index) % capacity
 
         fun timeAt(index: Int) = ts[physical(index)]
+
+        /**
+         * 旧文件不带采样档位。用缺口两侧较慢的间隔作参考，兼容中途切档；
+         * 电池广播可能在同一毫秒补一条，不能把这种瞬时读数当作采样频率。
+         * 序列端点缺少旁证时只应用统一的最长间隔。查询窗口平移不改变判定。
+         */
+        fun hasBreakBefore(index: Int): Boolean {
+            if (index == 0) return false
+            val previous = timeAt(index - 1)
+            val current = timeAt(index)
+            val delta = current - previous
+            if (delta > SAMPLE_GAP_MS) return true
+            if (delta <= 1_250L || index < 2 || index + 1 >= count) return false
+            val cadence = maxOf(previous - timeAt(index - 2), timeAt(index + 1) - current)
+            return cadence in 400L..SAMPLE_GAP_MS && delta > cadence * 5 / 2
+        }
 
         /**
          * 第一个时间戳 >= [ms] 的索引（都更小则返回 count）。ts 单调递增，可二分。
@@ -127,6 +121,7 @@ class DailySampleStore(
                 temperatureC = temp[p],
                 levelPercent = lvl[p],
                 charging = chg[p],
+                breakBefore = hasBreakBefore(index),
             )
         }
     }
@@ -205,9 +200,6 @@ class DailySampleStore(
     /** 每个文件里"有数据的日子"，避免每次查询都 listFiles + 排序。 */
     private var daysCache: List<String>? = null
 
-    /** yyyyMMdd → 当天 0 点的毫秒时间戳（区间判断每秒都在用）。 */
-    private val dayStartCache = HashMap<String, Long>()
-
     private val segmentCache = HashMap<String, DaySegments>()
 
     /** 任意一天的区间发生变化时自增，使跨天合并缓存失效。 */
@@ -256,25 +248,15 @@ class DailySampleStore(
     private fun dayKeyOf(timestamp: Long): String =
         DAY_KEY_FORMAT.get()!!.format(Date(timestamp))
 
-    private fun dayStartMs(dayKey: String): Long {
-        dayStartCache[dayKey]?.let { return it }
-        val fmt = SimpleDateFormat("yyyyMMdd", Locale.US)
-        val start = runCatching { fmt.parse(dayKey)?.time ?: 0L }.getOrDefault(0L)
-        dayStartCache[dayKey] = start
-        return start
-    }
-
-    /** 与 [fromMs, toMs) 有交集的日子。 */
+    /** 以当地日历日期定位 [fromMs, toMs)，兼容夏令时切换的 23 / 25 小时。 */
     private fun daysOverlapping(fromMs: Long, toMs: Long): List<String> {
         val days = availableDays()
-        if (days.isEmpty()) return emptyList()
-        val out = ArrayList<String>(2)
-        for (day in days) {
-            val start = dayStartMs(day)
-            val end = start + 86_400_000L
-            if (end > fromMs && start < toMs) out += day
-        }
-        return out
+        if (days.isEmpty() || toMs <= fromMs) return emptyList()
+        val first = days.binarySearch(dayKeyOf(fromMs))
+        val last = days.binarySearch(dayKeyOf(toMs - 1))
+        val lo = if (first < 0) first.inv() else first
+        val hi = if (last < 0) last.inv() else last + 1
+        return if (lo < hi) days.subList(lo, hi) else emptyList()
     }
 
     // ---------------------------------------------------------------- 写入
@@ -332,7 +314,7 @@ class DailySampleStore(
         } else {
             DayMeta(known.firstTs, ts, known.count + 1)
         }
-        // 这一天的区间缓存失效（曲线平移时的空档吸附要用）。
+        // 这一天的区间缓存失效。
         //
         // 如果这天之前是**只扫文件**得到的区间（进程刚启动、还没人加载过它），
         // 那些区间永远不会包含新样本，必须用刚加载好的 ring 重建一次。
@@ -342,7 +324,7 @@ class DailySampleStore(
             rebuildSegments(dayKey, seg.gapMs, ring)
         }
         segmentsVersion++
-        if (daysCache?.contains(dayKey) != true) daysCache = null
+        if (daysCache?.lastOrNull() != dayKey) daysCache = null
         return ts
     }
 
@@ -375,8 +357,8 @@ class DailySampleStore(
      * 曲线每秒刷新、历史越长天数越多，这个差距直接决定 App 会不会卡死。
      */
     private fun loadRing(dayKey: String): DayRing {
-        val ring = DayRing(dayKey)
-        val bytes = readDayBytes(dayKey) ?: return ring
+        val bytes = readDayBytes(dayKey) ?: return DayRing(dayKey)
+        val ring = DayRing(dayKey, bytes.size / RECORD_BYTES + 64)
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
         var pos = 0
         while (pos + RECORD_BYTES <= bytes.size) {
@@ -503,11 +485,16 @@ class DailySampleStore(
         var lastChg = false
         var n = 0
 
-        fun emit(ts: Long) {
+        var previousTs = firstTs
+        var breakBefore = false
+        var missing = 0
+        fun emit() {
             if (n == 0) return
             out.add(
                 PowerSample(
-                    timestamp = ts,
+                    timestamp = bucketStart,
+                    bucketEndMs = previousTs,
+                    breakBefore = breakBefore,
                     rawVoltageMv = (sumMv / n).toInt(),
                     currentUa = (sumUa / n).toInt(),
                     rawPowerW = peakW.coerceAtLeast(0f),
@@ -531,33 +518,45 @@ class DailySampleStore(
             val lo = ring.lowerBound(fromMs)
             val hi = ring.lowerBound(toMs) - 1
             for (i in lo..hi) {
-                val s = ring.sampleAt(i)
-                if (s.timestamp - bucketStart >= bucketMs) {
-                    emit(bucketStart)
-                    bucketStart = s.timestamp
+                // 在原始数组上分段、分桶，避免 24h 快速采样每次刷新分配 17 万个对象。
+                val p = ring.physical(i)
+                val ts = ring.ts[p]
+                val mv = ring.mv[p]
+                val ua = ring.ua[p]
+                val temp = ring.temp[p]
+                val level = ring.lvl[p]
+                val absent = (if (mv == PowerSample.UNSUPPORTED) 1 else 0) or
+                    (if (ua == PowerSample.UNSUPPORTED) 2 else 0) or
+                    (if (!temp.isFinite()) 4 else 0) or (if (level < 0) 8 else 0)
+                // 有效性变化时也分桶，避免 UNSUPPORTED 参与普通数值平均、缺测处被补线。
+                val gap = ts - previousTs > SAMPLE_GAP_MS || ring.hasBreakBefore(i)
+                if (n > 0 && (ts - bucketStart >= bucketMs || gap || absent != missing)) emit()
+                if (n == 0) {
+                    bucketStart = ts
+                    breakBefore = gap
                 }
-                if (s.rawPowerW > peakW) peakW = s.rawPowerW
-                sumMv += s.rawVoltageMv
-                sumUa += s.currentUa
-                if (!s.temperatureC.isNaN()) {
-                    sumTemp += s.temperatureC
+                previousTs = ts
+                missing = absent
+                if (ring.w[p] > peakW) peakW = ring.w[p]
+                sumMv += mv
+                sumUa += ua
+                if (temp.isFinite()) {
+                    sumTemp += temp
                     tempCount++
                 }
-                lastLvl = s.levelPercent
-                lastChg = s.charging
+                lastLvl = level
+                lastChg = ring.chg[p]
                 n++
             }
         }
-        emit(bucketStart)
+        emit()
         return out
     }
 
     /**
      * 数据实际存在的连续区间（相邻样本间隔超过 [gapMs] 就切成两段）。
      *
-     * 曲线平移时用它**跳过完全没有记录的空档**：App 被系统杀掉、手机重启、
-     * 或用户中途停止记录都会留下几小时的空洞，滑进去只会看到一张空图；
-     * 有了这些区间就能把窗口吸附到最近的有数据的边缘。
+     * 仅用于查询历史覆盖范围。绘图直接使用当前窗口的原始间隔，不扫描全部历史。
      *
      * **性能**：结果按天增量维护——每天的区间切分只在**新样本**上继续往后扫
      * （[DaySegments.extend]），跨天合并只处理区间个数（通常个位数）。
@@ -669,48 +668,32 @@ class DailySampleStore(
     @Synchronized
     fun energyBetween(fromMs: Long, toMs: Long): ChartEnergy {
         if (toMs <= fromMs) return ChartEnergy(0.0, 0.0)
-        val days = daysOverlapping(fromMs, toMs)
+        // 两端最多各向外取一个有效间隔。跨午夜保留上一条，按窗口裁剪，
+        // 既不把停采前的功率延伸到重启，也不把左边界以前的时间计入当前窗口。
         var on = 0.0
         var off = 0.0
-        for (day in days) {
+        var prevTs = 0L
+        var prevW = Float.NaN
+        var prevChg = false
+        val from = fromMs - SAMPLE_GAP_MS
+        val until = toMs + SAMPLE_GAP_MS
+        for (day in daysOverlapping(from, until)) {
             val ring = ringOf(day)
-            // 二分跳到区间左边界的前一条：那是积分起点。
-            // 早先这里从当天第 0 条开始逐条比较（8 万多条全扫一遍），
-            // 而它每秒都会被调用一次。
-            val startIdx = (ring.lowerBound(fromMs) - 1).coerceAtLeast(-1)
-            var prevTs = 0L
-            var prevW = 0f
-            var prevChg = false
-            var hasPrev = false
-            if (startIdx >= 0) {
-                prevTs = ring.timeAt(startIdx)
-                val p = ring.physical(startIdx)
-                prevW = ring.w[p]
-                prevChg = ring.chg[p]
-                hasPrev = true
-            }
-            var i = startIdx + 1
-            while (i < ring.count) {
-                val t = ring.timeAt(i)
-                if (t < fromMs) {
-                    i++
-                    continue
-                }
-                if (t >= toMs) break
+            val lo = (ring.lowerBound(fromMs) - 1).coerceAtLeast(0)
+            val hi = ring.lowerBound(toMs).coerceAtMost(ring.count - 1)
+            for (i in lo..hi) {
                 val p = ring.physical(i)
-                val w = ring.w[p]
-                if (hasPrev) {
-                    val dt = t - prevTs
+                val t = ring.ts[p]
+                if (prevW.isFinite() && t - prevTs in 1..SAMPLE_GAP_MS && !ring.hasBreakBefore(i)) {
+                    val dt = minOf(t, toMs) - maxOf(prevTs, fromMs)
                     if (dt > 0) {
                         val wh = prevW.toDouble() * dt / 3_600_000.0
                         if (prevChg) on += wh else off += wh
                     }
                 }
                 prevTs = t
-                prevW = w
+                prevW = ring.w[p]
                 prevChg = ring.chg[p]
-                hasPrev = true
-                i++
             }
         }
         return ChartEnergy(on, off)
@@ -780,6 +763,7 @@ class DailySampleStore(
         val out = ArrayList<PowerSample>(limit)
         val days = availableDays()
         for (day in days.asReversed()) {
+            if ((metaOf(day)?.lastTs ?: continue) <= afterMs) break
             val ring = ringOf(day)
             // 二分找到第一条 > afterMs 的记录，从末尾往回取，不再逐条比较
             val from = ring.lowerBound(afterMs + 1)
@@ -798,6 +782,7 @@ class DailySampleStore(
         val out = ArrayList<PowerSample>(limit)
         val days = availableDays()
         for (day in days.asReversed()) {
+            if ((metaOf(day)?.firstTs ?: continue) >= beforeMs) continue
             val ring = ringOf(day)
             // 二分定位到 beforeMs 之前的第一条（lowerBound 的返回值再减一），
             // 这样翻页成本是 O(log n + limit)，与当天记录总数无关。
@@ -808,6 +793,38 @@ class DailySampleStore(
             }
         }
         return out
+    }
+
+    /**
+     * 直接按展示行翻页，绝不在 UI 持有整天的原始采样。大间隔用二分跳到上一个
+     * 墙钟时间桶，首行就是桶内最新记录。1 秒档沿用逐条展示（含 0.5 秒采样）。
+     */
+    @Synchronized
+    fun displayPage(beforeMs: Long, afterMs: Long, intervalMs: Long, limit: Int): List<PowerSample> {
+        if (limit <= 0 || beforeMs <= afterMs) return emptyList()
+        val result = ArrayList<PowerSample>(limit)
+        var before = beforeMs
+        for (day in availableDays().asReversed()) {
+            val meta = metaOf(day) ?: continue
+            if (meta.lastTs <= afterMs) break
+            if (meta.firstTs >= before) continue
+            val ring = ringOf(day)
+            var index = ring.lowerBound(before) - 1
+            while (index >= 0) {
+                val time = ring.timeAt(index)
+                if (time <= afterMs) return result
+                result += ring.sampleAt(index)
+                if (result.size == limit) return result
+                if (intervalMs <= 1_000L) {
+                    before = time
+                    index--
+                } else {
+                    before = time / intervalMs * intervalMs
+                    index = ring.lowerBound(before) - 1
+                }
+            }
+        }
+        return result
     }
 
     /** 取某一天的全部记录（按时间正序），供按天导出。 */
@@ -830,7 +847,6 @@ class DailySampleStore(
         metaCache.clear()
         segmentCache.clear()
         daysCache = null
-        dayStartCache.clear()
         mergedRanges = null
         segmentsVersion++
         for (day in availableDays()) {
@@ -914,6 +930,6 @@ class DailySampleStore(
 }
 
 /** 供 DayRing 等使用：线程安全的 yyyyMMdd 格式化。 */
-private val DAY_KEY_FORMAT = ThreadLocal.withInitial {
-    SimpleDateFormat("yyyyMMdd", Locale.US)
+private val DAY_KEY_FORMAT = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue() = SimpleDateFormat("yyyyMMdd", Locale.US)
 }

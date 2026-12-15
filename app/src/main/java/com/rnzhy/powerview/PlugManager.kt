@@ -257,7 +257,7 @@ object PlugManager {
 
         val scale = resolveScale(device.did, rawVoltage, rawCurrent, rawPower, profile)
         // 功率可能是小数（cuco v3 是 float 瓦特），别在取整时丢掉
-        val powerW = if (hasPower) (rawPowerNum?.toDouble() ?: 0.0).toFloat() * scale.powerFactor else Float.NaN
+        val powerW = rawPowerNum?.toFloat()?.times(scale.powerFactor) ?: Float.NaN
         val reading = PlugReading(
             voltageV = if (hasVoltage && rawVoltage >= 0) rawVoltage * scale.voltageFactor else Float.NaN,
             currentA = if (hasCurrent && rawCurrent >= 0) rawCurrent * scale.currentFactor else Float.NaN,
@@ -285,15 +285,16 @@ object PlugManager {
             ),
         )
 
-        // 记录始终开启（不限时长、按天切分）
+        // 空回执不能伪造 0 W。仍保留开关状态，等下一条有效功率再入库。
+        if (effectivePowerW == null || !effectivePowerW.isFinite() || !Prefs.isPlugRecording(device.did)) return
         recorder(device.did).add(
             timestamp = now,
             // 设备不支持的属性记 UNSUPPORTED（电池电流本身可为负，不能用负数
             // 哨兵，否则放电电流会被误判成"不支持"）
             voltageMv = if (reading.voltageV.isNaN()) PowerSample.UNSUPPORTED else (reading.voltageV * 1000).toInt(),
             currentUa = if (reading.currentA.isNaN()) PowerSample.UNSUPPORTED else (reading.currentA * 1_000_000).toInt(),
-            powerW = effectivePowerW ?: 0f,
-            switchOn = switchOn ?: ((effectivePowerW ?: 0f) > 0.5f),
+            powerW = effectivePowerW,
+            switchOn = switchOn ?: (effectivePowerW > 0.5f),
             temperatureC = temperature,
         )
         _version.value = _version.value + 1

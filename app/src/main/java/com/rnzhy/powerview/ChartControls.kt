@@ -1,5 +1,8 @@
 package com.rnzhy.powerview
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -9,7 +12,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -31,13 +33,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
@@ -81,8 +84,6 @@ fun WindowPickerButton(
                 .clip(RoundedCornerShape(7.dp))
                 .background(CodeColors.PanelAlt)
                 .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() },
                     onClick = { expanded = true },
                 )
                 .padding(horizontal = if (square) 0.dp else 9.dp),
@@ -90,7 +91,7 @@ fun WindowPickerButton(
             horizontalArrangement = Arrangement.Center,
         ) {
             if (square) {
-                ClockIcon(CodeColors.Text, Modifier.size(ControlIconSize))
+                ClockIcon(motionColor(if (expanded) CodeColors.PowerLine else CodeColors.Text), Modifier.size(ControlIconSize))
             } else {
                 Text(
                     text = formatWindowLabel(windowMs),
@@ -101,7 +102,7 @@ fun WindowPickerButton(
                     softWrap = false,
                 )
                 Spacer(Modifier.width(3.dp))
-                ChevronDownIcon(CodeColors.TextDim, Modifier.size(13.dp))
+                ChevronDownIcon(CodeColors.TextDim, Modifier.size(13.dp).turnTo(if (expanded) 180f else 0f))
             }
         }
         DropdownMenu(
@@ -137,15 +138,14 @@ fun LockButton(
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val color = if (locked) CodeColors.LevelLine else CodeColors.TextDim
+    val color = motionColor(if (locked) CodeColors.LevelLine else CodeColors.TextDim)
     Box(
         modifier = modifier
             .size(ChartControlHeight)
             .clip(RoundedCornerShape(7.dp))
-            .background(if (locked) color.copy(alpha = 0.18f) else CodeColors.PanelAlt)
+            .semantics { contentDescription = if (locked) "解除曲线锁定" else "锁定曲线" }
+            .background(motionColor(if (locked) CodeColors.LevelLine.copy(alpha = 0.18f) else CodeColors.PanelAlt))
             .clickable(
-                indication = null,
-                interactionSource = remember { MutableInteractionSource() },
                 onClick = onToggle,
             ),
         contentAlignment = Alignment.Center,
@@ -161,15 +161,14 @@ fun FullscreenButton(
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val color = if (fullscreen) CodeColors.PowerLine else CodeColors.TextDim
+    val color = motionColor(if (fullscreen) CodeColors.PowerLine else CodeColors.TextDim)
     Box(
         modifier = modifier
             .size(ChartControlHeight)
             .clip(RoundedCornerShape(7.dp))
-            .background(if (fullscreen) color.copy(alpha = 0.2f) else CodeColors.PanelAlt)
+            .semantics { contentDescription = if (fullscreen) "退出全屏" else "进入全屏" }
+            .background(motionColor(if (fullscreen) CodeColors.PowerLine.copy(alpha = 0.2f) else CodeColors.PanelAlt))
             .clickable(
-                indication = null,
-                interactionSource = remember { MutableInteractionSource() },
                 onClick = onToggle,
             ),
         contentAlignment = Alignment.Center,
@@ -190,7 +189,7 @@ fun FullscreenButton(
  *
  * **调用方负责只在插座数据源下渲染它**：本机电池没有可控制的开关，
  * 电池源下这个按钮压根不该出现（不是置灰——灰按钮只会让人以为它坏了）。
- * [on] 为 null（状态还没读到）时用中性色，仍可点击。
+ * [on] 为 null（状态还没读到）时用中性色，等读到状态后再允许点击。
  */
 @Composable
 fun PlugSwitchButton(
@@ -199,52 +198,52 @@ fun PlugSwitchButton(
     onToggle: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val color = when (on) {
+    val targetColor = when (on) {
         true -> CodeColors.PowerLine      // 已通电：蓝
         false -> CodeColors.Discharging   // 已断电：红
         null -> CodeColors.TextDim        // 状态未读到：中性
     }
+    val color = motionColor(targetColor)
     Box(
         modifier = modifier
             .size(ChartControlHeight)
             .clip(RoundedCornerShape(7.dp))
-            .background(
-                if (on == true) color.copy(alpha = 0.18f) else CodeColors.PanelAlt
-            )
+            .semantics { contentDescription = if (on == true) "关闭插座" else "开启插座" }
+            .background(motionColor(if (on == true) targetColor.copy(alpha = 0.18f) else CodeColors.PanelAlt))
             .clickable(
-                indication = null,
-                interactionSource = remember { MutableInteractionSource() },
-                enabled = !switching,
+                enabled = !switching && on != null,
                 onClick = { on?.let { onToggle(!it) } },
             ),
         contentAlignment = Alignment.Center,
     ) {
-        if (switching) {
-            // 转圈：不画图标，改为一段绕圈的弧
-            val transition = rememberInfiniteTransition(label = "plugSwitchSpin")
-            val angle by transition.animateFloat(
-                initialValue = 0f,
-                targetValue = 360f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 750, easing = LinearEasing),
-                    repeatMode = RepeatMode.Restart,
-                ),
-                label = "plugSwitchAngle",
-            )
-            Canvas(Modifier.size(ControlIconSize)) {
-                val stroke = size.width * 0.13f
-                drawArc(
-                    color = color,
-                    startAngle = angle,
-                    sweepAngle = 260f,
-                    useCenter = false,
-                    topLeft = Offset(stroke / 2f, stroke / 2f),
-                    size = Size(size.width - stroke, size.height - stroke),
-                    style = Stroke(width = stroke, cap = StrokeCap.Round),
+        Crossfade(switching, animationSpec = tween(CONTROL_MS), label = "powerCommand") { busy ->
+            if (busy) {
+                // 转圈：不画图标，改为一段绕圈的弧
+                val transition = rememberInfiniteTransition(label = "plugSwitchSpin")
+                val angle by transition.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 360f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 750, easing = LinearEasing),
+                        repeatMode = RepeatMode.Restart,
+                    ),
+                    label = "plugSwitchAngle",
                 )
+                Canvas(Modifier.size(ControlIconSize)) {
+                    val stroke = size.width * 0.13f
+                    drawArc(
+                        color = color,
+                        startAngle = angle,
+                        sweepAngle = 260f,
+                        useCenter = false,
+                        topLeft = Offset(stroke / 2f, stroke / 2f),
+                        size = Size(size.width - stroke, size.height - stroke),
+                        style = Stroke(width = stroke, cap = StrokeCap.Round),
+                    )
+                }
+            } else {
+                PowerIcon(color, Modifier.size(ControlIconSize))
             }
-        } else {
-            PowerIcon(color, Modifier.size(ControlIconSize))
         }
     }
 }
@@ -265,15 +264,13 @@ fun RecordingPill(
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val color = if (recording) CodeColors.Charging else CodeColors.Discharging
+    val color = motionColor(if (recording) CodeColors.Charging else CodeColors.Discharging)
     Row(
         modifier = modifier
             .height(24.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(color.copy(alpha = 0.16f))
             .clickable(
-                indication = null,
-                interactionSource = remember { MutableInteractionSource() },
                 onClick = onToggle,
             )
             .padding(horizontal = 8.dp),
@@ -318,9 +315,8 @@ fun BackChevronButton(
     Box(
         modifier = modifier
             .size(ChartControlHeight)
+            .semantics { contentDescription = "返回" }
             .clickable(
-                indication = null,
-                interactionSource = remember { MutableInteractionSource() },
                 onClick = onClick,
             ),
         contentAlignment = Alignment.Center,
@@ -350,14 +346,13 @@ fun IntervalPickerButton(
                 .clip(RoundedCornerShape(7.dp))
                 .background(CodeColors.PanelAlt)
                 .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() },
                     onClick = { expanded = true },
                 )
                 .padding(horizontal = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
+                modifier = Modifier.animateContentSize(tween(CONTROL_MS)),
                 text = "间隔 ${options.firstOrNull { it.second == intervalMs }?.first ?: "--"}",
                 color = CodeColors.Text,
                 fontSize = 11.sp,
@@ -366,7 +361,7 @@ fun IntervalPickerButton(
                 softWrap = false,
             )
             Spacer(Modifier.width(3.dp))
-            ChevronDownIcon(CodeColors.TextDim, Modifier.size(13.dp))
+            ChevronDownIcon(CodeColors.TextDim, Modifier.size(13.dp).turnTo(if (expanded) 180f else 0f))
         }
         DropdownMenu(
             expanded = expanded,
@@ -416,7 +411,7 @@ fun IntervalPickerButton(
  *
  * 竖向上锁体+锁梁整体居中，锁体底边落在 0.95h 附近，视觉重心不偏。
  */
-private fun DrawScope.lockIcon(color: Color, locked: Boolean, size: Size) {
+private fun DrawScope.lockIcon(color: Color, closed: Float, size: Size) {
     val w = size.width
     val h = size.height
     val stroke = w * 0.085f
@@ -443,7 +438,7 @@ private fun DrawScope.lockIcon(color: Color, locked: Boolean, size: Size) {
     val r = minOf(w * 0.19f, h * shackleH * 0.98f)
     val arcCy = h * top + r
     // 解锁态整体上抬，让右腿之外的部分离开锁体
-    val lift = if (locked) 0f else h * 0.07f
+    val lift = (1f - closed) * h * 0.07f
     val cy = arcCy - lift
 
     drawArc(
@@ -463,10 +458,10 @@ private fun DrawScope.lockIcon(color: Color, locked: Boolean, size: Size) {
         color, Offset(cx + r, cy), Offset(cx + r, legBottom),
         strokeWidth = stroke, cap = StrokeCap.Round,
     )
-    if (locked) {
+    if (closed > 0f) {
         // 左腿只在上锁时才有：两条腿都插进锁体 = 闭合
         drawLine(
-            color, Offset(cx - r, cy), Offset(cx - r, legBottom),
+            color, Offset(cx - r, cy), Offset(cx - r, cy + (legBottom - cy) * closed),
             strokeWidth = stroke, cap = StrokeCap.Round,
         )
     }
@@ -568,7 +563,8 @@ private fun DrawScope.clockIcon(color: Color, size: Size) {
 
 @Composable
 private fun LockIcon(color: Color, locked: Boolean, modifier: Modifier = Modifier) {
-    Canvas(modifier) { lockIcon(color, locked, size) }
+    val closed by animateFloatAsState(if (locked) 1f else 0f, tween(CONTROL_MS), label = "shackle")
+    Canvas(modifier) { lockIcon(color, closed, size) }
 }
 
 @Composable

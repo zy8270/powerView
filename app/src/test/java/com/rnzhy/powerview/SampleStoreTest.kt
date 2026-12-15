@@ -3,6 +3,8 @@ package com.rnzhy.powerview
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
 import org.junit.Before
 import org.junit.Test
 import java.io.File
@@ -270,5 +272,92 @@ class SampleStoreTest {
         }
         // 最后一段的右端必须是刚写进去的最新时间戳
         assertEquals(ts, ranges.last().last)
+    }
+
+    @Test
+    fun downsamplingPreservesShortGapInsideOneLargeBucket() {
+        val store = DailySampleStore(dir, "power")
+        for (i in 0..600) {
+            if (i in 31..59) continue
+            store.add(base + i * 1000, 4200, -1234, 36f, 25f, 60, true)
+        }
+        val rows = store.queryRange(base, base + 600_001, 2)
+        assertEquals(base + 30_000, rows.first().bucketEndMs)
+        assertEquals(base + 60_000, rows[1].timestamp)
+        assertEquals(base + 600_000, rows.last().bucketEndMs)
+        assertEquals(5.7, store.energyBetween(base, base + 600_001).chargedWh, 0.0001)
+        assertEquals(0.0, store.energyBetween(base + 31_000, base + 58_000).chargedWh, 0.0)
+    }
+
+    @Test
+    fun shortOutageIsConsistentWhenZoomingAndDoesNotCountAsEnergy() {
+        val store = DailySampleStore(dir, "power")
+        for (ms in listOf(0L, 500L, 1000L, 4000L, 4500L, 5000L, 8000L, 11000L)) {
+            store.add(base + ms, 4100, -12, 36f, 25f, 50, true)
+        }
+        // 0.5 秒采样中的 3 秒断档必须保留，随后切换到 3 秒采样不应产生新断点。
+        val timeline = ChartTimeline(base, base + 11000)
+        for (limit in listOf(1, 300)) {
+            val rows = store.queryRange(base, base + 11001, limit)
+            assertEquals(1, rows.count { it.breakBefore })
+            assertNull(timeline.nearest(rows, base + 2500))
+            assertNotNull(timeline.nearest(rows, base + 6500))
+        }
+        assertEquals(0.08, store.energyBetween(base, base + 11000).chargedWh, 1e-8)
+        assertEquals(0.0, store.energyBetween(base + 1500, base + 3500).chargedWh, 0.0)
+    }
+
+    @Test
+    fun energyClipsBothEdgesAndConnectsAcrossMidnight() {
+        val store = DailySampleStore(dir, "power")
+        val midnight = dayFmt.parse("20260312")!!.time
+        store.add(midnight - 1000, 4200, 100, 36f, 25f, 50, true)
+        store.add(midnight, 4200, 100, 72f, 25f, 50, false)
+        store.add(midnight + 1000, 4200, 100, 36f, 25f, 50, true)
+        val energy = store.energyBetween(midnight - 500, midnight + 500)
+        assertEquals(0.005, energy.chargedWh, 1e-8)
+        assertEquals(0.01, energy.dischargedWh, 1e-8)
+    }
+
+    @Test
+    fun bucketDoesNotAverageUnsupportedVoltageWithRealMeasurements() {
+        val store = DailySampleStore(dir, "power")
+        for (i in 0..39) {
+            val mv = if (i in 5..8) PowerSample.UNSUPPORTED else 4200
+            store.add(base + i * 1000, mv, -200, 5f, 32f, 71, true)
+        }
+        val rows = store.queryRange(base, base + 40_000, 2)
+        assertTrue(rows.all { it.rawVoltageMv == 4200 || it.rawVoltageMv == PowerSample.UNSUPPORTED })
+        assertEquals(PowerSample.UNSUPPORTED, rows[1].rawVoltageMv)
+        assertEquals(4200, rows[2].rawVoltageMv)
+    }
+
+    @Test
+    fun halfSecondDayRetainsBothEndsAndPagesWithoutDuplicateBuckets() {
+        val day = dayFmt.parse("20260116")!!.time
+        val total = 172_800
+        val raw = java.nio.ByteBuffer.allocate(total * DailySampleStore.RECORD_BYTES)
+        repeat(total) { i ->
+            raw.putLong(day + i * 500L).putInt(4200).putInt(100).putFloat(2f)
+                .putFloat(25f).putInt(50).putInt(1)
+        }
+        File(dir, "power_20260116.rec").writeBytes(raw.array())
+        val store = DailySampleStore(dir, "power")
+        val out = store.queryRange(day, day + 86_400_000L, 300)
+        assertEquals(day, out.first().timestamp)
+        assertEquals(day + 86_399_500L, out.last().bucketEndMs)
+        assertTrue(out.zipWithNext().all { (a, b) -> a.connectsTo(b) })
+        val start = System.nanoTime()
+        repeat(10) {
+            store.queryRange(day, day + 86_400_000L, 300)
+            store.energyBetween(day, day + 86_400_000L)
+        }
+        println("24h 172800 samples, 10 chart + energy queries: ${(System.nanoTime() - start) / 1_000_000}ms")
+        val step = 600_000L
+        val newest = store.displayPage(Long.MAX_VALUE, 0, step, 100)
+        val older = store.displayPage(newest.last().timestamp / step * step, 0, step, 100)
+        assertEquals(144, (newest + older).size)
+        assertEquals(144, (newest + older).distinctBy { it.timestamp / step }.size)
+        assertEquals(2, store.displayPage(day + 1000, 0L, 1000, 10).size)
     }
 }

@@ -13,6 +13,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -108,20 +111,6 @@ class MainActivity : ComponentActivity() {
                 androidx.activity.compose.BackHandler(enabled = aodMode) { aodMode = false }
                 androidx.activity.compose.BackHandler(enabled = accountOpen) { accountOpen = false }
 
-                val liveInfo by PowerState.info.collectAsState()
-                // 伪息屏的数值跟随当前数据源：选了插座就显示插座功率
-                val aodSettings by Prefs.settings.collectAsState()
-                val aodPlugLive by PlugManager.live.collectAsState()
-                val aodPlug = aodPlugLive[aodSettings.miActiveDid]
-                val aodPower: Double = aodPlug?.reading?.displayPowerW()?.toDouble()
-                    ?: liveInfo?.powerW
-                    ?: 0.0
-                val aodCharging = if (aodSettings.miActiveDid.isNotEmpty()) {
-                    aodPlug?.switchOn != false
-                } else {
-                    liveInfo?.isCharging == true
-                }
-
                 Box(
                     Modifier
                         .fillMaxSize()
@@ -138,24 +127,38 @@ class MainActivity : ComponentActivity() {
 
                     AnimatedVisibility(
                         visible = aodMode,
-                        enter = fadeIn(),
-                        exit = fadeOut(),
+                        enter = fadeIn(tween(PANEL_MS)),
+                        exit = fadeOut(tween(CONTROL_MS)),
                     ) {
+                        // 仅在伪息屏可见时订阅，不能把手机功率当成离线插座的数据。
+                        val liveInfo by PowerState.info.collectAsState()
+                        val settings by Prefs.settings.collectAsState()
+                        val plugs by PlugManager.live.collectAsState()
+                        val devices by PlugManager.devices.collectAsState()
+                        val did = devices.firstOrNull { it.did == settings.miActiveDid }?.did
+                        val reading = plugs[did]?.reading?.displayPowerW()
+                        val last by androidx.compose.runtime.produceState<Float?>(null, did, reading == null) {
+                            value = if (did != null && reading == null) {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    PlugManager.recorder(did).lastSample()?.rawPowerW
+                                }
+                            } else null
+                        }
                         AodScreen(
                             info = liveInfo,
                             levelPercent = liveInfo?.levelPercent ?: 0,
                             onExit = { aodMode = false },
-                            powerOverride = aodPower,
-                            chargingOverride = aodCharging,
-                            hideBattery = aodSettings.miActiveDid.isNotEmpty(),
+                            powerOverride = (reading ?: last)?.toDouble(),
+                            chargingOverride = if (did != null) true else liveInfo?.isCharging,
+                            hideBattery = did != null,
                         )
                     }
 
                     // 账号页盖在最上层（含伪息屏之上——息屏时不会点到它）
                     AnimatedVisibility(
                         visible = accountOpen,
-                        enter = fadeIn(),
-                        exit = fadeOut(),
+                        enter = fadeIn(tween(PANEL_MS)) + slideInHorizontally(tween(PANEL_MS)) { it / 8 },
+                        exit = fadeOut(tween(CONTROL_MS)) + slideOutHorizontally(tween(CONTROL_MS)) { it / 8 },
                     ) {
                         MiAccountScreen(onClose = { accountOpen = false })
                     }

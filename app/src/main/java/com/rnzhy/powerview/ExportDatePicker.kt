@@ -1,9 +1,9 @@
 package com.rnzhy.powerview
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
@@ -108,7 +107,7 @@ fun ExportDatePickerDialog(
             }
         },
         text = {
-            Column {
+            Column(Modifier.animateContentSize(tween(PANEL_MS))) {
                 // 星期表头
                 Row(Modifier.fillMaxWidth()) {
                     listOf("一", "二", "三", "四", "五", "六", "日").forEach { w ->
@@ -123,42 +122,44 @@ fun ExportDatePickerDialog(
                 }
                 Spacer(Modifier.height(4.dp))
                 // 日期网格
-                val cells = firstDayOfWeek - 1 + daysInMonth
-                val rows = (cells + 6) / 7
-                for (r in 0 until rows) {
-                    Row(Modifier.fillMaxWidth()) {
-                        for (c in 0 until 7) {
-                            val index = r * 7 + c
-                            val day = index - (firstDayOfWeek - 1) + 1
-                            if (day < 1 || day > daysInMonth) {
-                                Spacer(Modifier.weight(1f).aspectRatio(1f))
-                                continue
-                            }
-                            val dayKey = String.format(Locale.US, "%04d%02d%02d", year, month + 1, day)
-                            val enabled = dayKey in availableDays
-                            Box(
-                                Modifier
-                                    .weight(1f)
-                                    .aspectRatio(1f)
-                                    .padding(2.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (enabled) CodeColors.Accent.copy(alpha = 0.22f)
-                                        else Color.Transparent,
+                Column(Modifier.enterPanel(year to month)) {
+                    val cells = firstDayOfWeek - 1 + daysInMonth
+                    val rows = (cells + 6) / 7
+                    for (r in 0 until rows) {
+                        Row(Modifier.fillMaxWidth()) {
+                            for (c in 0 until 7) {
+                                val index = r * 7 + c
+                                val day = index - (firstDayOfWeek - 1) + 1
+                                if (day < 1 || day > daysInMonth) {
+                                    Spacer(Modifier.weight(1f).aspectRatio(1f))
+                                    continue
+                                }
+                                val dayKey = String.format(Locale.US, "%04d%02d%02d", year, month + 1, day)
+                                val enabled = dayKey in availableDays
+                                Box(
+                                    Modifier
+                                        .weight(1f)
+                                        .aspectRatio(1f)
+                                        .padding(2.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (enabled) CodeColors.Accent.copy(alpha = 0.22f)
+                                            else Color.Transparent,
+                                        )
+                                        .clickable(enabled = enabled) { onPick(dayKey) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = day.toString(),
+                                        color = when {
+                                            enabled -> CodeColors.Text
+                                            else -> CodeColors.LineNumber.copy(alpha = 0.45f)
+                                        },
+                                        fontSize = 12.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = if (enabled) FontWeight.Medium else FontWeight.Normal,
                                     )
-                                    .clickable(enabled = enabled) { onPick(dayKey) },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = day.toString(),
-                                    color = when {
-                                        enabled -> CodeColors.Text
-                                        else -> CodeColors.LineNumber.copy(alpha = 0.45f)
-                                    },
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = if (enabled) FontWeight.Medium else FontWeight.Normal,
-                                )
+                                }
                             }
                         }
                     }

@@ -31,14 +31,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -62,7 +63,6 @@ private const val DrawerWidthFraction = 0.8f
 @Composable
 fun RightSideDrawer(
     open: Boolean,
-    onOpen: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     widthFraction: Float = DrawerWidthFraction,
@@ -71,7 +71,7 @@ fun RightSideDrawer(
 ) {
     val scope = rememberCoroutineScope()
     val progress = remember { Animatable(0f) }
-    var dragAccum by remember { mutableFloatStateOf(0f) }
+    val showing by remember { derivedStateOf { progress.value > 0f } }
 
     LaunchedEffect(open) {
         progress.animateTo(
@@ -90,11 +90,11 @@ fun RightSideDrawer(
         content()
 
         // 遮罩
-        if (progress.value > 0.01f) {
+        if (open || showing) {
             Box(
                 Modifier
                     .fillMaxSize()
-                    .background(ScrimColor.copy(alpha = ScrimColor.alpha * progress.value))
+                    .drawBehind { drawRect(ScrimColor.copy(alpha = ScrimColor.alpha * progress.value)) }
                     .clickable(
                         indication = null,
                         interactionSource = remember { MutableInteractionSource() },
@@ -104,8 +104,7 @@ fun RightSideDrawer(
         }
 
         // 抽屉面板
-        if (progress.value > 0.01f) {
-            val offsetX = (drawerWidthPx * (1f - progress.value)).roundToInt()
+        if (open || showing) {
             val currentOnDismiss by rememberUpdatedState(onDismiss)
 
             Column(
@@ -113,34 +112,29 @@ fun RightSideDrawer(
                     .align(Alignment.TopEnd)
                     .width(maxWidth * widthFraction)
                     .fillMaxHeight()
-                    .offset { IntOffset(offsetX, 0) }
+                    .offset { IntOffset((drawerWidthPx * (1f - progress.value)).roundToInt(), 0) }
                     .clip(RoundedCornerShape(topStart = 16.dp, bottomStart = 16.dp))
                     .background(CodeColors.Panel)
                     // 抽屉从状态栏下方开始，顶部留出和顶栏等高的空白，
                     // 这样"设置"两个字不会顶到通知栏里
                     .statusBarsPadding()
-                    .pointerInput(Unit) {
+                    .pointerInput(drawerWidthPx, open) {
+                        if (!open || drawerWidthPx <= 0f) return@pointerInput
+                        var target = progress.value
                         detectHorizontalDragGestures(
-                            onDragStart = { dragAccum = 0f },
+                            onDragStart = { target = progress.value },
                             onHorizontalDrag = { change, dragAmount ->
                                 change.consume()
-                                dragAccum += dragAmount
-                                val next = (progress.value + dragAccum / drawerWidthPx)
-                                    .coerceIn(0f, 1f)
-                                dragAccum = 0f
-                                scope.launch { progress.snapTo(next) }
+                                // 抽屉在右侧，向右拖动应减少打开比例。累计目标不依赖异步动画帧。
+                                target = (target - dragAmount / drawerWidthPx).coerceIn(0f, 1f)
+                                scope.launch { progress.snapTo(target) }
                             },
                             onDragEnd = {
-                                if (progress.value < 0.6f) currentOnDismiss()
-                                else scope.launch { progress.animateTo(1f, tween(160)) }
+                                if (target < 0.6f) currentOnDismiss()
+                                else scope.launch { progress.animateTo(1f, tween(CONTROL_MS)) }
                             },
                             onDragCancel = {
-                                scope.launch {
-                                    progress.animateTo(
-                                        if (progress.value < 0.6f) 0f else 1f,
-                                        tween(160),
-                                    )
-                                }
+                                scope.launch { progress.animateTo(1f, tween(CONTROL_MS)) }
                             },
                         )
                     },
@@ -179,7 +173,7 @@ fun PowerTopBar(
             .padding(horizontal = 8.dp),
     ) {
         Row(
-            modifier = Modifier.align(Alignment.Center),
+            modifier = Modifier.align(Alignment.Center).padding(horizontal = 44.dp).enterPanel(title),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -189,12 +183,13 @@ fun PowerTopBar(
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 modifier = Modifier.weight(1f, fill = false),
+                overflow = TextOverflow.Ellipsis,
             )
             if (titleTag != null) {
                 Spacer(Modifier.width(5.dp))
                 Text(
                     text = titleTag,
-                    color = titleTagColor,
+                    color = motionColor(titleTagColor),
                     fontSize = 9.5.sp,
                     fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                     maxLines = 1,
@@ -208,8 +203,6 @@ fun PowerTopBar(
                 .size(40.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() },
                     onClick = onAccountClick,
                 ),
             contentAlignment = Alignment.Center,
@@ -217,7 +210,7 @@ fun PowerTopBar(
             Icon(
                 imageVector = Icons.Filled.Person,
                 contentDescription = "小米账号",
-                tint = if (accountActive) CodeColors.Charging else CodeColors.Text,
+                tint = motionColor(if (accountActive) CodeColors.Charging else CodeColors.Text),
                 modifier = Modifier.size(22.dp),
             )
         }
@@ -228,8 +221,6 @@ fun PowerTopBar(
                 .size(40.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() },
                     onClick = onSettingsClick,
                 ),
             contentAlignment = Alignment.Center,

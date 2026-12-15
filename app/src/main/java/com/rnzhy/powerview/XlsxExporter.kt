@@ -9,7 +9,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
-import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -260,6 +259,7 @@ object XlsxExporter {
     private const val MIME_XLSX =
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
     private fun writeViaMediaStore(context: Context, fileName: String, bytes: ByteArray) {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
